@@ -1,0 +1,396 @@
+{
+  "n_valid_frames": 1000,
+  "start_frame": 10050,
+  "frames_processed": 1139,
+  "last_frame_processed": 11188,
+  "pose_confidence": 0.0,
+  "joint_names": {
+    "0": "Nose",
+    "1": "Neck",
+    "2": "RShoulder",
+    "3": "RElbow",
+    "4": "RWrist",
+    "5": "LShoulder",
+    "6": "LElbow",
+    "7": "LWrist",
+    "8": "MidHip",
+    "9": "RHip",
+    "10": "RKnee",
+    "11": "RAnkle",
+    "12": "LHip",
+    "13": "LKnee",
+    "14": "LAnkle",
+    "15": "REye",
+    "16": "LEye",
+    "17": "REar",
+    "18": "LEar",
+    "19": "LBigToe",
+    "20": "LSmallToe",
+    "21": "LHeel",
+    "22": "RBigToe",
+    "23": "RSmallToe",
+    "24": "RHeel"
+  },
+  "bones": [
+    [
+      18,
+      0,
+      "REar-Nose"
+    ],
+    [
+      17,
+      0,
+      "LEar-Nose"
+    ],
+    [
+      17,
+      18,
+      "LEar-REar"
+    ],
+    [
+      2,
+      5,
+      "RShoulder-LShoulder"
+    ],
+    [
+      2,
+      9,
+      "RShoulder-RHip"
+    ],
+    [
+      9,
+      12,
+      "RHip-LHip"
+    ],
+    [
+      12,
+      5,
+      "LHip-LShoulder"
+    ],
+    [
+      2,
+      3,
+      "RShoulder-RElbow"
+    ],
+    [
+      3,
+      4,
+      "RElbow-RWrist"
+    ],
+    [
+      5,
+      6,
+      "LShoulder-LElbow"
+    ],
+    [
+      6,
+      7,
+      "LElbow-LWrist"
+    ],
+    [
+      9,
+      10,
+      "RHip-RKnee"
+    ],
+    [
+      10,
+      11,
+      "RKnee-RAnkle"
+    ],
+    [
+      11,
+      22,
+      "RAnkle-RBigToe"
+    ],
+    [
+      11,
+      24,
+      "RAnkle-RHeel"
+    ],
+    [
+      12,
+      13,
+      "LHip-LKnee"
+    ],
+    [
+      13,
+      14,
+      "LKnee-LAnkle"
+    ],
+    [
+      14,
+      19,
+      "LAnkle-LBigToe"
+    ],
+    [
+      14,
+      21,
+      "LAnkle-LHeel"
+    ]
+  ],
+  "neighbors": {
+    "18": [
+      0,
+      17
+    ],
+    "0": [
+      18,
+      17
+    ],
+    "17": [
+      0,
+      18
+    ],
+    "2": [
+      5,
+      9,
+      3
+    ],
+    "5": [
+      2,
+      12,
+      6
+    ],
+    "9": [
+      2,
+      12,
+      10
+    ],
+    "12": [
+      9,
+      5,
+      13
+    ],
+    "3": [
+      2,
+      4
+    ],
+    "4": [
+      3
+    ],
+    "6": [
+      5,
+      7
+    ],
+    "7": [
+      6
+    ],
+    "10": [
+      9,
+      11
+    ],
+    "11": [
+      10,
+      22,
+      24
+    ],
+    "22": [
+      11
+    ],
+    "24": [
+      11
+    ],
+    "13": [
+      12,
+      14
+    ],
+    "14": [
+      13,
+      19,
+      21
+    ],
+    "19": [
+      14
+    ],
+    "21": [
+      14
+    ]
+  },
+  "bone_lengths": {
+    "REar-Nose": 0.1781724215167329,
+    "RShoulder-LShoulder": 0.2950071373886798,
+    "RShoulder-RElbow": 0.2542438090582338,
+    "LAnkle-LBigToe": 0.1624878848445282,
+    "RKnee-RAnkle": 0.4578198051186123,
+    "LKnee-LAnkle": 0.4357184894604309,
+    "RAnkle-RBigToe": 0.19881109855953777,
+    "RElbow-RWrist": 0.23088607287239776,
+    "LEar-Nose": 0.13275636316277745,
+    "LEar-REar": 0.2862076830178393,
+    "LShoulder-LElbow": 0.25781810491669577,
+    "RAnkle-RHeel": 0.06361928392837246,
+    "LAnkle-LHeel": 0.04700151782379837,
+    "LElbow-LWrist": 0.2458746640143831,
+    "LHip-LKnee": 0.4010408250753522,
+    "LHip-LShoulder": 0.4777561141361567,
+    "RShoulder-RHip": 0.45729258462514627,
+    "RHip-RKnee": 0.41317727670992155
+  },
+  "bone_confidence": {
+    "REar-Nose": 0.401,
+    "RShoulder-LShoulder": 0.408,
+    "RShoulder-RElbow": 0.199,
+    "LAnkle-LBigToe": 0.174,
+    "RKnee-RAnkle": 0.406,
+    "LKnee-LAnkle": 0.271,
+    "RAnkle-RBigToe": 0.341,
+    "RElbow-RWrist": 0.179,
+    "LEar-Nose": 0.319,
+    "LEar-REar": 0.054,
+    "LShoulder-LElbow": 0.253,
+    "RAnkle-RHeel": 0.117,
+    "LAnkle-LHeel": 0.024,
+    "LElbow-LWrist": 0.119,
+    "LHip-LKnee": 0.008,
+    "LHip-LShoulder": 0.003,
+    "RShoulder-RHip": 0.026,
+    "RHip-RKnee": 0.023
+  },
+  "bone_reproj_error": {
+    "REar-Nose": 1.4146215224483991,
+    "RShoulder-LShoulder": 2.360697038677785,
+    "RShoulder-RElbow": 2.697952747310199,
+    "LAnkle-LBigToe": 2.5831483781510682,
+    "RKnee-RAnkle": 2.3657730881646826,
+    "LKnee-LAnkle": 2.6365423499942193,
+    "RAnkle-RBigToe": 2.4020498739840606,
+    "RElbow-RWrist": 2.771152327639307,
+    "LEar-Nose": 2.125233602837321,
+    "LEar-REar": 1.4626965420450515,
+    "LShoulder-LElbow": 1.676245327884297,
+    "RAnkle-RHeel": 2.4329701681591396,
+    "LAnkle-LHeel": 2.626778255795678,
+    "LElbow-LWrist": 1.385265914267434,
+    "LHip-LKnee": 1.9687515474460264,
+    "LHip-LShoulder": 3.906299215458413,
+    "RShoulder-RHip": 2.9133775026116107,
+    "RHip-RKnee": 2.602588305372693
+  },
+  "base_pose": [
+    [
+      NaN,
+      NaN,
+      NaN
+    ],
+    [
+      NaN,
+      NaN,
+      NaN
+    ],
+    [
+      NaN,
+      NaN,
+      NaN
+    ],
+    [
+      NaN,
+      NaN,
+      NaN
+    ],
+    [
+      NaN,
+      NaN,
+      NaN
+    ],
+    [
+      NaN,
+      NaN,
+      NaN
+    ],
+    [
+      NaN,
+      NaN,
+      NaN
+    ],
+    [
+      NaN,
+      NaN,
+      NaN
+    ],
+    [
+      NaN,
+      NaN,
+      NaN
+    ],
+    [
+      NaN,
+      NaN,
+      NaN
+    ],
+    [
+      NaN,
+      NaN,
+      NaN
+    ],
+    [
+      NaN,
+      NaN,
+      NaN
+    ],
+    [
+      NaN,
+      NaN,
+      NaN
+    ],
+    [
+      NaN,
+      NaN,
+      NaN
+    ],
+    [
+      NaN,
+      NaN,
+      NaN
+    ],
+    [
+      NaN,
+      NaN,
+      NaN
+    ],
+    [
+      NaN,
+      NaN,
+      NaN
+    ],
+    [
+      NaN,
+      NaN,
+      NaN
+    ],
+    [
+      NaN,
+      NaN,
+      NaN
+    ],
+    [
+      NaN,
+      NaN,
+      NaN
+    ],
+    [
+      NaN,
+      NaN,
+      NaN
+    ],
+    [
+      NaN,
+      NaN,
+      NaN
+    ],
+    [
+      NaN,
+      NaN,
+      NaN
+    ],
+    [
+      NaN,
+      NaN,
+      NaN
+    ],
+    [
+      NaN,
+      NaN,
+      NaN
+    ]
+  ]
+}
