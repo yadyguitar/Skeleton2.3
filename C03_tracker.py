@@ -65,6 +65,7 @@ from enum import IntEnum
 from itertools import combinations
 from pathlib import Path
 from typing import Optional
+from scipy.ndimage import distance_transform_edt
 from scipy.optimize import least_squares
 
 from C01_anthropometrics import (
@@ -91,14 +92,14 @@ from C02_kalman_init import (
 # =============================================================================
 
 # Confianza minima de OpenPose para considerar un joint detectado.
-DEFAULT_CONF_THRESH: float = 0.70
+DEFAULT_CONF_THRESH: float = 0.75
 
 # Error de reproyeccion maximo para aceptar una triangulacion O2.
 DEFAULT_MAX_REPROJ_PX: float = 15.0
 
 # Tolerancia relativa para la restriccion de longitud osea post-inferencia.
 # Un hueso cuya longitud actual este dentro de [L*(1-tol), L*(1+tol)] no se toca.
-DEFAULT_BONE_TOL: float = 0.15   # +/-15 %
+DEFAULT_BONE_TOL: float = 0.10   # +/-15 %
 
 # Numero de iteraciones del paso de restriccion osea (converge en 2-3 pasadas).
 BONE_ENFORCE_ITERS: int = 2
@@ -130,6 +131,17 @@ O1A1_SIGMA_ACC_M: float = 0.080
 O1A1_TEMPORAL_QUALITY_MIN: float = 0.60
 O1A1_ALPHA_Z: float = 1.0
 O1A1_ALPHA_ACC: float = 0.35
+
+# Energia O1.A1 con silueta YOLO. Cada sigma normaliza unidades distintas.
+SIGMA_SIL_PX: float = 10.0
+SIGMA_COV: float = 0.2
+SIGMA_CONE_MIN_RAD: float = np.deg2rad(0.35)
+SIGMA_BONE_M: float = 0.02
+SIGMA_DIR: float = 0.1
+SIGMA_TEMP_M: float = 0.05
+DECAY_PER_FRAME: float = 0.01
+O1A1_MASK_SEGMENT_SAMPLES: int = 1
+O1A1_MASK_SPHERE_SAMPLES: int = 48
 
 O1A1_SIGMA_ACC_BY_JOINT: dict[int, float] = {
     0: 0.060,    # Nose
@@ -553,6 +565,80 @@ def _fibonacci_sphere_directions(n: int) -> np.ndarray:
     return np.column_stack((r * np.cos(theta), r * np.sin(theta), z))
 
 
+def _orthonormal_basis_from_axis(axis: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    axis = np.asarray(axis, dtype=float).reshape(3)
+    helper = np.array([0.0, 1.0, 0.0]) if abs(axis[1]) < 0.9 else np.array([1.0, 0.0, 0.0])
+    u = np.cross(axis, helper)
+    u /= max(float(np.linalg.norm(u)), 1e-12)
+    v = np.cross(axis, u)
+    v /= max(float(np.linalg.norm(v)), 1e-12)
+    return u, v
+
+
+def _cone_directions(axis: np.ndarray, half_angle: float, n: int) -> np.ndarray:
+    """Muestra direcciones dentro de un cono alrededor de axis."""
+    axis = np.asarray(axis, dtype=float).reshape(3)
+    axis /= max(float(np.linalg.norm(axis)), 1e-12)
+    n = max(int(n), 1)
+    if n == 1 or half_angle <= 1e-9:
+        return axis.reshape(1, 3)
+
+    u, v = _orthonormal_basis_from_axis(axis)
+    i = np.arange(n - 1, dtype=float)
+    # Disco uniforme en angulo solido aproximado: radio angular proporcional a sqrt.
+    r = np.sqrt((i + 0.5) / max(n - 1, 1)) * np.tan(half_angle)
+    theta = np.pi * (3.0 - np.sqrt(5.0)) * i
+    dirs = axis[None, :] + (r * np.cos(theta))[:, None] * u + (r * np.sin(theta))[:, None] * v
+    dirs /= np.maximum(np.linalg.norm(dirs, axis=1, keepdims=True), 1e-12)
+    return np.vstack([axis, dirs])
+
+
+def cone_sphere_shell_candidates(
+    anchor: np.ndarray,
+    bone_length: float,
+    ray_origin: np.ndarray,
+    ray_dir: np.ndarray,
+    half_angle: float,
+    n_cone_dirs: int,
+) -> tuple[np.ndarray, str]:
+    """
+    Genera candidatos desde la interseccion cono-rayo con esfera/shell anatomica.
+
+    Para cada direccion dentro del cono se intersecta el rayo
+    ro + t d con esferas centradas en el ancla de radio L +/- offsets.
+    """
+    anchor = np.asarray(anchor, dtype=float).reshape(3)
+    ro, rd, ray_ok = _normalize_ray(ray_origin, ray_dir)
+    if not ray_ok:
+        return np.empty((0, 3), dtype=float), "invalid_ray"
+
+    radial_offsets = SIGMA_BONE_M * np.array([-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0])
+    radii = np.maximum(float(bone_length) + radial_offsets, 1e-6)
+    dirs = _cone_directions(rd, half_angle, n_cone_dirs)
+    oc = ro - anchor
+    points = []
+
+    for radius in radii:
+        c = float(np.dot(oc, oc) - radius * radius)
+        for d in dirs:
+            b = 2.0 * float(np.dot(d, oc))
+            disc = b * b - 4.0 * c
+            if disc < 0.0:
+                continue
+            sqrt_disc = float(np.sqrt(max(disc, 0.0)))
+            for t in ((-b - sqrt_disc) / 2.0, (-b + sqrt_disc) / 2.0):
+                if t >= 0.0:
+                    points.append(ro + t * d)
+
+    if not points:
+        return np.empty((0, 3), dtype=float), "cone_sphere_empty"
+
+    candidates = np.asarray(points, dtype=float)
+    # Quitar duplicados aproximados de intersecciones tangenciales/repetidas.
+    _, unique_idx = np.unique(np.round(candidates, 6), axis=0, return_index=True)
+    return candidates[np.sort(unique_idx)], "cone_sphere_shell"
+
+
 def _initial_guess(
     anchor_3d: np.ndarray,
     bone_length: float,
@@ -786,6 +872,241 @@ def estimate_o1a1_position(
         ),
         "weights": (w1, w2, w3, w4),
         "reason": "cone_sphere_feasible" if feasible else "cone_sphere_empty_fallback",
+    }
+    return estimated.astype(float), metrics
+
+
+def bilinear_sample_image(image: np.ndarray, uv: np.ndarray) -> tuple[float, bool]:
+    """Muestra bilineal en coordenadas pixel (u, v)."""
+    if image is None:
+        return np.nan, False
+    h, w = image.shape[:2]
+    u, v = float(uv[0]), float(uv[1])
+    if not (0.0 <= u <= w - 1 and 0.0 <= v <= h - 1):
+        return np.nan, False
+    x0, y0 = int(np.floor(u)), int(np.floor(v))
+    x1, y1 = min(x0 + 1, w - 1), min(y0 + 1, h - 1)
+    dx, dy = u - x0, v - y0
+    value = (
+        (1.0 - dx) * (1.0 - dy) * image[y0, x0]
+        + dx * (1.0 - dy) * image[y0, x1]
+        + (1.0 - dx) * dy * image[y1, x0]
+        + dx * dy * image[y1, x1]
+    )
+    return float(value), True
+
+
+def project_point_safe(cam, point_3d: np.ndarray) -> tuple[np.ndarray, bool]:
+    if cam is None or point_3d is None or not np.all(np.isfinite(point_3d)):
+        return np.full(2, np.nan), False
+    try:
+        uv = np.asarray(cam.project(point_3d), dtype=float).reshape(2)
+    except Exception:
+        return np.full(2, np.nan), False
+    return uv, bool(np.all(np.isfinite(uv)))
+
+
+def projected_segment_coverage(
+    cam,
+    mask: Optional[np.ndarray],
+    anchor: np.ndarray,
+    point: np.ndarray,
+    n_samples: int = O1A1_MASK_SEGMENT_SAMPLES,
+) -> tuple[float, bool]:
+    """Fraccion del segmento 3D ancla-joint cuya proyeccion cae dentro de la mascara."""
+    if mask is None:
+        return 0.0, False
+    h, w = mask.shape[:2]
+    inside = 0
+    valid = 0
+    for tau in np.linspace(0.0, 1.0, int(max(n_samples, 2))):
+        xyz = (1.0 - tau) * anchor + tau * point
+        uv, ok = project_point_safe(cam, xyz)
+        if not ok:
+            continue
+        u, v = int(round(uv[0])), int(round(uv[1]))
+        if 0 <= u < w and 0 <= v < h:
+            valid += 1
+            inside += int(bool(mask[v, u]))
+    if valid == 0:
+        return 0.0, False
+    return float(inside / valid), True
+
+
+def choose_mask_camera_info(
+    mask_infos: Optional[list[Optional[dict]]],
+    cam_objects: list,
+    preferred_camera_id: int = 2,
+) -> tuple[Optional[dict], Optional[object], int]:
+    """Prefiere la camara lateral/RPI (id 2) para terminos de silueta."""
+    if not mask_infos or not cam_objects:
+        return None, None, -1
+    for idx, (info, cam) in enumerate(zip(mask_infos, cam_objects)):
+        if info is not None and getattr(cam, "camera_id", idx) == preferred_camera_id:
+            return info, cam, idx
+    for idx, (info, cam) in enumerate(zip(mask_infos, cam_objects)):
+        if info is not None:
+            return info, cam, idx
+    return None, None, -1
+
+
+def estimate_o1a1_position_mask_energy(
+    state: JointState,
+    anchor_state: JointState,
+    anchor_3d: np.ndarray,
+    bone_length: float,
+    ray_origin: np.ndarray,
+    ray_dir: np.ndarray,
+    cam_objects: list,
+    mask_infos: Optional[list[Optional[dict]]] = None,
+    previous_position: Optional[np.ndarray] = None,
+    previous_anchor_position: Optional[np.ndarray] = None,
+    cone_half_angle_rad: Optional[float] = None,
+) -> tuple[np.ndarray, dict]:
+    """O1.A1 con energia normalizada por sigmas y evidencia de silueta YOLO."""
+    anchor = np.asarray(anchor_3d, dtype=float).reshape(3)
+    ro, rd, ray_ok = _normalize_ray(ray_origin, ray_dir)
+    L = float(max(bone_length, 1e-9))
+    if not ray_ok or not np.all(np.isfinite(anchor)):
+        return anchor.copy(), {"converged": False, "reason": "invalid_ray_or_anchor"}
+
+    if cone_half_angle_rad is None or not np.isfinite(cone_half_angle_rad):
+        alpha_max = np.deg2rad(O1A1_CONE_MIN_HALF_ANGLE_DEG)
+    else:
+        alpha_max = float(np.clip(
+            cone_half_angle_rad,
+            np.deg2rad(O1A1_CONE_MIN_HALF_ANGLE_DEG),
+            np.deg2rad(O1A1_CONE_MAX_HALF_ANGLE_DEG),
+        ))
+
+    prev = (
+        np.asarray(previous_position, dtype=float).reshape(3)
+        if previous_position is not None and np.all(np.isfinite(previous_position))
+        else None
+    )
+    prev_anchor = (
+        np.asarray(previous_anchor_position, dtype=float).reshape(3)
+        if previous_anchor_position is not None and np.all(np.isfinite(previous_anchor_position))
+        else None
+    )
+
+    candidates, candidate_source = cone_sphere_shell_candidates(
+        anchor=anchor,
+        bone_length=L,
+        ray_origin=ro,
+        ray_dir=rd,
+        half_angle=alpha_max,
+        n_cone_dirs=O1A1_MASK_SPHERE_SAMPLES,
+    )
+    if len(candidates) == 0:
+        # Si por ruido no hay cruce cono-shell, caer a la esfera completa mantiene
+        # continuidad, pero queda marcado en metrics para diagnostico.
+        dirs = _fibonacci_sphere_directions(max(48, O1A1_MASK_SPHERE_SAMPLES))
+        candidates = anchor + L * dirs
+        candidate_source = "fallback_full_sphere"
+
+    mask_info, mask_cam, mask_cam_idx = choose_mask_camera_info(mask_infos, cam_objects, 2)
+    mask = mask_info.get("mask") if mask_info else None
+    sdt = mask_info.get("sdt") if mask_info else None
+    mask_conf = float(mask_info.get("conf", 0.0)) if mask_info else 0.0
+    if mask is None or sdt is None:
+        mask_conf = 0.0
+
+    anchor_conf = o1a1_anchor_weight(anchor_state)
+    joint_conf = _bounded_weight(state.obs_conf, default=0.75)
+    k = int(max(state.frames_since_triangulated or 0, 0))
+    decay = max(0.0, 1.0 - DECAY_PER_FRAME * k)
+
+    total = np.zeros(len(candidates), dtype=float)
+    terms = {name: np.zeros(len(candidates), dtype=float)
+             for name in ("sil", "cov", "cone", "bone", "dir", "temp")}
+    valid_sil = np.zeros(len(candidates), dtype=bool)
+    valid_cov = np.zeros(len(candidates), dtype=bool)
+
+    if mask_conf > 0.0 and mask_cam is not None:
+        for i, p in enumerate(candidates):
+            uv, ok = project_point_safe(mask_cam, p)
+            if ok:
+                sdt_val, in_frame = bilinear_sample_image(sdt, uv)
+                if in_frame:
+                    valid_sil[i] = True
+                    terms["sil"][i] = (mask_conf / (SIGMA_SIL_PX**2)) * max(0.0, sdt_val) ** 2
+
+            coverage, has_cov = projected_segment_coverage(
+                mask_cam,
+                mask,
+                anchor,
+                p,
+                n_samples=O1A1_MASK_SEGMENT_SAMPLES,
+            )
+            if has_cov:
+                valid_cov[i] = True
+                terms["cov"][i] = (
+                    (anchor_conf * mask_conf / (SIGMA_COV**2))
+                    * (1.0 - coverage) ** 2
+                )
+
+    cand_vec = candidates - ro
+    cand_norm = np.linalg.norm(cand_vec, axis=1)
+    valid_depth = cand_norm > 1e-9
+    cos_angles = np.full(len(candidates), -1.0)
+    cos_angles[valid_depth] = (cand_vec[valid_depth] @ rd) / cand_norm[valid_depth]
+    alphas = np.arccos(np.clip(cos_angles, -1.0, 1.0))
+    sigma_cone = max(alpha_max, SIGMA_CONE_MIN_RAD)
+    terms["cone"] = (joint_conf / (sigma_cone**2)) * np.maximum(0.0, alphas - alpha_max) ** 2
+
+    bone_dists = np.linalg.norm(candidates - anchor, axis=1)
+    terms["bone"] = ((bone_dists - L) ** 2) / (SIGMA_BONE_M**2)
+
+    if prev is not None and prev_anchor is not None:
+        prev_dir = prev - prev_anchor
+        prev_norm = np.linalg.norm(prev_dir)
+        if prev_norm > 1e-9:
+            prev_dir = prev_dir / prev_norm
+            cur_dir = candidates - anchor
+            cur_norm = np.linalg.norm(cur_dir, axis=1)
+            ok = cur_norm > 1e-9
+            cur_unit = np.zeros_like(cur_dir)
+            cur_unit[ok] = cur_dir[ok] / cur_norm[ok, None]
+            terms["dir"] = (decay / (SIGMA_DIR**2)) * np.sum((cur_unit - prev_dir) ** 2, axis=1)
+
+    if prev is not None:
+        terms["temp"] = (decay / (SIGMA_TEMP_M**2)) * np.sum((candidates - prev) ** 2, axis=1)
+
+    for values in terms.values():
+        total += values
+
+    depths = (candidates - ro) @ rd
+    total = np.where(depths >= 0.0, total, np.inf)
+    best_idx = int(np.nanargmin(total))
+    estimated = np.asarray(candidates[best_idx], dtype=float)
+
+    metrics = {
+        "converged": True,
+        "iterations": 1,
+        "reason": "mask_energy",
+        "candidate_source": candidate_source,
+        "n_candidates": int(len(candidates)),
+        "cost": float(total[best_idx]),
+        "residuals": {name: float(values[best_idx]) for name, values in terms.items()},
+        "feasible": bool(np.isfinite(total[best_idx])),
+        "mask_camera_index": int(mask_cam_idx),
+        "mask_conf": float(mask_conf),
+        "anchor_conf": float(anchor_conf),
+        "joint_conf": float(joint_conf),
+        "decay": float(decay),
+        "frames_since_o2": int(k),
+        "cone_angle_deg": float(np.degrees(alphas[best_idx])),
+        "cone_half_angle_deg": float(np.degrees(alpha_max)),
+        "cone_violation_deg": float(np.degrees(max(0.0, alphas[best_idx] - alpha_max))),
+        "bone_residual": float(np.linalg.norm(estimated - anchor) - L),
+        "depth_residual": (
+            float(np.dot(estimated - ro, rd) - np.dot(prev - ro, rd))
+            if prev is not None else np.nan
+        ),
+        "kalman_residual": np.nan,
+        "silhouette_available": bool(valid_sil[best_idx]),
+        "coverage_available": bool(valid_cov[best_idx]),
     }
     return estimated.astype(float), metrics
 
@@ -1345,6 +1666,8 @@ def classify_obs_level(
     keypoints_per_cam: list[Optional[np.ndarray]],
     triangulated_3d: np.ndarray,
     conf_thresh: float,
+    mask_infos: Optional[list[Optional[dict]]] = None,
+    mask_gate_margin_px: float = np.inf,
 ) -> ObsLevel:
     """
     Clasifica el nivel de observacion de un joint en el frame actual.
@@ -1362,12 +1685,35 @@ def classify_obs_level(
     if np.all(np.isfinite(triangulated_3d[joint_id])):
         return ObsLevel.O2
 
-    for kp in keypoints_per_cam:
+    for ci, kp in enumerate(keypoints_per_cam):
         if kp is not None and joint_id < kp.shape[0]:
             if kp[joint_id, 2] >= conf_thresh:
+                if not keypoint_passes_mask_gate(
+                    kp[joint_id, :2],
+                    mask_infos[ci] if mask_infos and ci < len(mask_infos) else None,
+                    mask_gate_margin_px,
+                ):
+                    continue
                 return ObsLevel.O1
 
     return ObsLevel.O0
+
+
+def keypoint_passes_mask_gate(
+    uv: np.ndarray,
+    mask_info: Optional[dict],
+    margin_px: float,
+) -> bool:
+    """Acepta un keypoint O1 solo si cae dentro/cerca de la mascara YOLO."""
+    if mask_info is None or not np.isfinite(margin_px):
+        return True
+    sdt = mask_info.get("sdt")
+    if sdt is None:
+        return True
+    value, ok = bilinear_sample_image(sdt, uv)
+    if not ok:
+        return False
+    return bool(value <= float(margin_px))
 
 
 def _is_anchor_a2(ns: JointState) -> bool:
@@ -1728,6 +2074,8 @@ def infer_O1_A1(
     anchor_state: JointState,
     bone_lengths: dict[str, float],
     kalman: KalmanRig,
+    cam_objects: Optional[list] = None,
+    mask_infos: Optional[list[Optional[dict]]] = None,
 ) -> np.ndarray:
     """
     O1·A1 -- Optimizacion cono + esfera anatomica + continuidad temporal.
@@ -1759,18 +2107,34 @@ def infer_O1_A1(
         ),
     )
 
-    estimated, metrics = estimate_o1a1_position(
-        anchor_3d         = anchor_state.position,
-        bone_length       = bone_len,
-        ray_origin        = state.ray_origin,
-        ray_dir           = state.ray_dir,
-        previous_position = previous_position,
-        previous2_position = state.o1a1_previous2_position,
-        previous_anchor_position = state.o1a1_previous_anchor_position,
-        kalman_position   = kalman_ref,
-        cone_half_angle_rad = state.ray_cone_half_angle_rad,
-        weights           = weights,
-    )
+    use_mask_energy = bool(cam_objects) and mask_infos is not None
+    if use_mask_energy:
+        estimated, metrics = estimate_o1a1_position_mask_energy(
+            state=state,
+            anchor_state=anchor_state,
+            anchor_3d=anchor_state.position,
+            bone_length=bone_len,
+            ray_origin=state.ray_origin,
+            ray_dir=state.ray_dir,
+            cam_objects=cam_objects,
+            mask_infos=mask_infos,
+            previous_position=previous_position,
+            previous_anchor_position=state.o1a1_previous_anchor_position,
+            cone_half_angle_rad=state.ray_cone_half_angle_rad,
+        )
+    else:
+        estimated, metrics = estimate_o1a1_position(
+            anchor_3d         = anchor_state.position,
+            bone_length       = bone_len,
+            ray_origin        = state.ray_origin,
+            ray_dir           = state.ray_dir,
+            previous_position = previous_position,
+            previous2_position = state.o1a1_previous2_position,
+            previous_anchor_position = state.o1a1_previous_anchor_position,
+            kalman_position   = kalman_ref,
+            cone_half_angle_rad = state.ray_cone_half_angle_rad,
+            weights           = weights,
+        )
     metrics["kalman_prediction_error"] = kalman_error
     metrics["temporal_quality"] = o1a1_temporal_quality(metrics)
     metrics["acc_sigma_m"] = acc_sigma
@@ -1793,6 +2157,8 @@ def infer_O1_A1_wrist_from_elbow_nearest_camera(
     elbow_state: JointState,
     bone_lengths: dict[str, float],
     kalman: KalmanRig,
+    cam_objects: Optional[list] = None,
+    mask_infos: Optional[list[Optional[dict]]] = None,
 ) -> np.ndarray:
     """
     O1.A1 especial para munecas: optimizacion con esfera centrada en el codo actual.
@@ -1824,18 +2190,33 @@ def infer_O1_A1_wrist_from_elbow_nearest_camera(
             if O1A1_USE_ACC_ENERGY else 0.0
         ),
     )
-    estimated, metrics = estimate_o1a1_position(
-        anchor_3d         = elbow_state.position,
-        bone_length       = bone_len,
-        ray_origin        = state.ray_origin,
-        ray_dir           = state.ray_dir,
-        previous_position = previous_position,
-        previous2_position = state.o1a1_previous2_position,
-        previous_anchor_position = state.o1a1_previous_anchor_position,
-        kalman_position   = kalman_ref,
-        cone_half_angle_rad = state.ray_cone_half_angle_rad,
-        weights           = weights,
-    )
+    if cam_objects and mask_infos is not None:
+        estimated, metrics = estimate_o1a1_position_mask_energy(
+            state=state,
+            anchor_state=elbow_state,
+            anchor_3d=elbow_state.position,
+            bone_length=bone_len,
+            ray_origin=state.ray_origin,
+            ray_dir=state.ray_dir,
+            cam_objects=cam_objects,
+            mask_infos=mask_infos,
+            previous_position=previous_position,
+            previous_anchor_position=state.o1a1_previous_anchor_position,
+            cone_half_angle_rad=state.ray_cone_half_angle_rad,
+        )
+    else:
+        estimated, metrics = estimate_o1a1_position(
+            anchor_3d         = elbow_state.position,
+            bone_length       = bone_len,
+            ray_origin        = state.ray_origin,
+            ray_dir           = state.ray_dir,
+            previous_position = previous_position,
+            previous2_position = state.o1a1_previous2_position,
+            previous_anchor_position = state.o1a1_previous_anchor_position,
+            kalman_position   = kalman_ref,
+            cone_half_angle_rad = state.ray_cone_half_angle_rad,
+            weights           = weights,
+        )
     metrics["kalman_prediction_error"] = kalman_error
     metrics["temporal_quality"] = o1a1_temporal_quality(metrics)
     metrics["acc_sigma_m"] = acc_sigma
@@ -2412,6 +2793,8 @@ class BodyTracker:
         bone_enforce_tol: float = DEFAULT_BONE_TOL,
         bone_enforce_iters: int = BONE_ENFORCE_ITERS,
         kalman_direct_blend: float = 0.0,
+        o1_mask_gate_enabled: bool = True,
+        o1_mask_gate_margin_px: float = 12.0,
     ):
         self.kalman        = kalman
         self.bone_lengths  = bone_lengths
@@ -2423,6 +2806,8 @@ class BodyTracker:
         self.bone_enforce_tol = float(bone_enforce_tol)
         self.bone_enforce_iters = int(bone_enforce_iters)
         self.kalman_direct_blend = float(np.clip(kalman_direct_blend, 0.0, 1.0))
+        self.o1_mask_gate_enabled = bool(o1_mask_gate_enabled)
+        self.o1_mask_gate_margin_px = float(o1_mask_gate_margin_px)
         self.projection_rms_px = (
             float(projection_rms_px)
             if np.isfinite(projection_rms_px) and projection_rms_px > 0.0
@@ -2450,6 +2835,7 @@ class BodyTracker:
         reproj_errors: dict[int, float],
         triangulation_angles: dict[int, float],
         mask_o2: np.ndarray,
+        mask_infos: Optional[list[Optional[dict]]] = None,
     ) -> np.ndarray:
         """
         Procesa un frame completo y devuelve la pose 3D estimada.
@@ -2480,8 +2866,15 @@ class BodyTracker:
         # Tambien calcula los rayos para los joints O1.
         for jid in ACTIVE_JOINTS_SORTED:
             s = self.states[jid]
+            gate_infos = mask_infos if (self.o1_mask_gate_enabled and mask_infos is not None) else None
+            gate_margin = self.o1_mask_gate_margin_px if gate_infos is not None else np.inf
             obs_lv = classify_obs_level(
-                jid, keypoints_per_cam, triangulated_3d, self.conf_thresh
+                jid,
+                keypoints_per_cam,
+                triangulated_3d,
+                self.conf_thresh,
+                gate_infos,
+                gate_margin,
             )
             s.obs_level = obs_lv
 
@@ -2513,6 +2906,12 @@ class BodyTracker:
                     if kp is None or jid >= kp.shape[0]:
                         continue
                     conf = kp[jid, 2]
+                    if not keypoint_passes_mask_gate(
+                        kp[jid, :2],
+                        gate_infos[ci] if gate_infos and ci < len(gate_infos) else None,
+                        gate_margin,
+                    ):
+                        continue
                     if conf >= self.conf_thresh and conf > best_conf:
                         best_conf = conf
                         best_cam_idx = ci
@@ -2578,7 +2977,9 @@ class BodyTracker:
                             and elbow_s.strategy_key is not None
                             and np.all(np.isfinite(elbow_s.position))):
                         pos = infer_O1_A1_wrist_from_elbow_nearest_camera(
-                            s, elbow_s, self.bone_lengths, self.kalman
+                            s, elbow_s, self.bone_lengths, self.kalman,
+                            cam_objects=cam_objects,
+                            mask_infos=mask_infos,
                         )
                         s.anchor_level = AnchorLevel.A1
                         s.best_anchor = elbow_id
@@ -2600,7 +3001,11 @@ class BodyTracker:
                         s.strategy_key = "O1.A0"
                         s.strategy_anchor = None
                 elif s.anchor_level == AnchorLevel.A1 and anc_s is not None:
-                    pos = infer_O1_A1(s, anc_s, self.bone_lengths, self.kalman)
+                    pos = infer_O1_A1(
+                        s, anc_s, self.bone_lengths, self.kalman,
+                        cam_objects=cam_objects,
+                        mask_infos=mask_infos,
+                    )
                     s.provenance = anc_id
                     s.strategy_key = "O1.A1"
                     s.strategy_anchor = anc_id
@@ -2608,7 +3013,11 @@ class BodyTracker:
                     seq_anchor_id = find_current_single_anchor(jid, self.states)
                     seq_anchor = self.states[seq_anchor_id] if seq_anchor_id is not None else None
                     if seq_anchor is not None:
-                        pos = infer_O1_A1(s, seq_anchor, self.bone_lengths, self.kalman)
+                        pos = infer_O1_A1(
+                            s, seq_anchor, self.bone_lengths, self.kalman,
+                            cam_objects=cam_objects,
+                            mask_infos=mask_infos,
+                        )
                         s.anchor_level = AnchorLevel.A1
                         s.best_anchor = seq_anchor_id
                         s.anchor_candidates = [seq_anchor_id]
@@ -2965,8 +3374,37 @@ if __name__ == "__main__":
                         help="Incluye conos/circulos/esferas debug al calcular limites 3D")
     parser.add_argument("--viz-camera-tilt-deg", type=float, default=0.0,
                         help="Correccion visual fija de pitch de la ZED en grados; prueba 20 o -20")
+    parser.add_argument("--show-yolo-seg", action="store_true",
+                        help="Dibuja segmentacion YOLO de persona sobre cada camara")
+    parser.add_argument("--yolo-seg-model", type=str, default="yolo11n-seg.pt",
+                        help="Modelo YOLO segmentacion, por ejemplo yolo11n-seg.pt o yolov8n-seg.pt")
+    parser.add_argument("--yolo-seg-conf", type=float, default=0.35,
+                        help="Confianza minima YOLO para mascara de persona")
+    parser.add_argument("--yolo-seg-imgsz", type=int, default=416,
+                        help="Tamano de inferencia YOLO")
+    parser.add_argument("--yolo-seg-alpha", type=float, default=0.32,
+                        help="Opacidad de la mascara YOLO dibujada")
+    parser.add_argument("--yolo-seg-every", type=int, default=1,
+                        help="Corre YOLO cada N frames y reutiliza la ultima mascara entre medias")
+    parser.add_argument("--yolo-seg-device", type=str, default=None,
+                        help="Dispositivo YOLO opcional: 0, cpu, cuda, etc.")
+    parser.add_argument("--o1a1-mask-samples", type=int, default=O1A1_MASK_SPHERE_SAMPLES,
+                        help="Candidatos por radio para energia O1.A1 con mascara")
+    parser.add_argument("--o1a1-cov-samples", type=int, default=O1A1_MASK_SEGMENT_SAMPLES,
+                        help="Muestras del segmento ancla-joint para coverage O1.A1")
+    parser.add_argument("--no-o1-mask-gate", action="store_true",
+                        help="No filtra observaciones O1 con la mascara YOLO")
+    parser.add_argument("--o1-mask-gate-margin-px", type=float, default=12.0,
+                        help="Margen permitido fuera de la mascara para aceptar keypoint O1")
+    parser.add_argument("--auto-play", action="store_true",
+                        help="No espera tecla: avanza frames automaticamente")
+    parser.add_argument("--display-every", type=int, default=1,
+                        help="Redibuja Matplotlib cada N frames en auto-play")
     parser.add_argument("--step",       type=int,   default=1)
     args = parser.parse_args()
+
+    O1A1_MASK_SPHERE_SAMPLES = max(32, int(args.o1a1_mask_samples))
+    O1A1_MASK_SEGMENT_SAMPLES = max(3, int(args.o1a1_cov_samples))
 
     if len(args.cams) != len(args.cam_ids):
         raise ValueError("--cams y --cam-ids deben tener el mismo numero de elementos.")
@@ -2976,6 +3414,9 @@ if __name__ == "__main__":
         args.cam_frame_offsets = [0] * len(args.cams)
     if len(args.cam_frame_offsets) != len(args.cams):
         raise ValueError("--cam-frame-offsets debe tener un valor por cada video en --cams.")
+    args.yolo_seg_every = max(1, int(args.yolo_seg_every))
+    args.yolo_seg_alpha = float(np.clip(args.yolo_seg_alpha, 0.0, 1.0))
+    args.display_every = max(1, int(args.display_every))
     if args.kalman_fast:
         if args.kalman_q_scale == 1.0:
             args.kalman_q_scale = 10.0
@@ -3038,8 +3479,46 @@ if __name__ == "__main__":
             "(frame_idx + offset)."
         )
 
-    # 3. OpenPose
-    print("\n[3] Inicializando OpenPose...")
+    # 3. YOLO segmentacion opcional
+    # Importar PyTorch/YOLO antes de OpenPose evita conflictos de DLL CUDA en Windows.
+    yolo_seg_model = None
+    if args.show_yolo_seg:
+        print("\n[3] Inicializando YOLO-seg...")
+        try:
+            from ultralytics import YOLO
+        except ImportError as exc:
+            raise RuntimeError(
+                "No encontre ultralytics. Instala YOLO con: "
+                "py -3.10 -m pip install ultralytics"
+            ) from exc
+        except OSError as exc:
+            raise RuntimeError(
+                "Ultralytics intento importar torch, pero PyTorch no pudo cargar "
+                "sus DLLs CUDA. Revisa que estes usando el Python correcto y reinstala "
+                "torch/torchvision/torchaudio para una misma version CUDA. Diagnostico:\n"
+                "  py -3.10 check_yolo_env.py\n"
+                "Reparacion tipica para tu Python 3.10:\n"
+                "  py -3.10 -m pip uninstall -y torch torchvision torchaudio\n"
+                "  py -3.10 -m pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu118\n"
+            ) from exc
+        yolo_seg_model = YOLO(args.yolo_seg_model)
+        print(
+            f"    Modelo: {args.yolo_seg_model} | conf={args.yolo_seg_conf:g} "
+            f"| imgsz={args.yolo_seg_imgsz} | cada {args.yolo_seg_every} frame(s)"
+        )
+        print(
+            "    O1.A1 mask energy: "
+            f"samples={O1A1_MASK_SPHERE_SAMPLES}, "
+            f"coverage_samples={O1A1_MASK_SEGMENT_SAMPLES}"
+        )
+        print(
+            "    O1 mask gate: "
+            f"{'off' if args.no_o1_mask_gate else 'on'} "
+            f"| margin={args.o1_mask_gate_margin_px:g}px"
+        )
+
+    # 3.5 OpenPose
+    print("\n[3.5] Inicializando OpenPose...")
     wrapper = build_openpose_wrapper(str(args.openpose))
 
     # 4. Kalman + BodyTracker
@@ -3090,6 +3569,8 @@ if __name__ == "__main__":
         bone_enforce_tol = args.bone_tol,
         bone_enforce_iters = args.bone_iters,
         kalman_direct_blend = args.kalman_direct_blend,
+        o1_mask_gate_enabled = args.show_yolo_seg and not args.no_o1_mask_gate,
+        o1_mask_gate_margin_px = args.o1_mask_gate_margin_px,
     )
 
     if args.cam_ids == [0, 1] or args.cam_ids == [1, 0]:
@@ -3203,6 +3684,102 @@ if __name__ == "__main__":
         "O0.A1": "#f0b27a",
         "O0.A0": "#e74c3c",
     }
+
+    def pick_person_yolo_mask(result, frame_shape, kp=None):
+        """Elige una mascara de persona, prefiriendo la que cubre keypoints."""
+        if result is None or result.masks is None or result.boxes is None:
+            return None
+
+        h, w = frame_shape[:2]
+        polygons = result.masks.xy
+        classes = result.boxes.cls.detach().cpu().numpy().astype(int)
+        confs = result.boxes.conf.detach().cpu().numpy()
+
+        valid_uv = []
+        if kp is not None:
+            for jid in ACTIVE_JOINTS_SORTED:
+                if jid < kp.shape[0] and kp[jid, 2] >= args.conf_thresh:
+                    u = int(round(kp[jid, 0]))
+                    v = int(round(kp[jid, 1]))
+                    if 0 <= u < w and 0 <= v < h:
+                        valid_uv.append((u, v))
+
+        best_score = -np.inf
+        best_mask = None
+        for poly_xy, cls_id, conf in zip(polygons, classes, confs):
+            if cls_id != 0 or float(conf) < args.yolo_seg_conf:
+                continue
+
+            if poly_xy is None or len(poly_xy) < 3:
+                continue
+
+            poly = np.asarray(poly_xy, dtype=np.float32)
+            poly[:, 0] = np.clip(poly[:, 0], 0, w - 1)
+            poly[:, 1] = np.clip(poly[:, 1], 0, h - 1)
+
+            mask = np.zeros((h, w), dtype=np.uint8)
+            cv2.fillPoly(mask, [np.round(poly).astype(np.int32)], 1)
+            mask = mask.astype(bool)
+
+            area = float(np.count_nonzero(mask))
+            if area <= 0.0:
+                continue
+
+            covered = 0
+            if valid_uv:
+                covered = sum(1 for u, v in valid_uv if mask[v, u])
+                score = covered * 100000.0 + float(conf) * 1000.0 + area / max(h * w, 1)
+            else:
+                score = float(conf) * 1000.0 + area / max(h * w, 1)
+
+            if score > best_score:
+                best_score = score
+                best_mask = {
+                    "mask": mask,
+                    "conf": float(conf),
+                    "sdt": (
+                        distance_transform_edt(~mask)
+                        - distance_transform_edt(mask)
+                    ).astype(np.float32),
+                }
+
+        return best_mask
+
+    def run_yolo_segmentation(frames, keypoints_all):
+        if yolo_seg_model is None:
+            return [None] * len(frames)
+
+        predict_kwargs = {
+            "conf": args.yolo_seg_conf,
+            "imgsz": args.yolo_seg_imgsz,
+            "classes": [0],
+            "verbose": False,
+        }
+        if args.yolo_seg_device:
+            predict_kwargs["device"] = args.yolo_seg_device
+
+        results = yolo_seg_model.predict(frames, **predict_kwargs)
+        return [
+            pick_person_yolo_mask(result, frame.shape, kp)
+            for result, frame, kp in zip(results, frames, keypoints_all)
+        ]
+
+    def draw_yolo_mask_overlay(img, mask, color=(255, 80, 0)):
+        if isinstance(mask, dict):
+            mask = mask.get("mask")
+        if mask is None:
+            return img
+        overlay = img.copy()
+        overlay[mask] = color
+        out = cv2.addWeighted(overlay, args.yolo_seg_alpha, img, 1.0 - args.yolo_seg_alpha, 0)
+
+        contours, _ = cv2.findContours(
+            mask.astype(np.uint8),
+            cv2.RETR_EXTERNAL,
+            cv2.CHAIN_APPROX_SIMPLE,
+        )
+        cv2.drawContours(out, contours, -1, color, 2)
+        return out
 
     def base_strategy_key(key):
         """Devuelve la llave base de color para una estrategia."""
@@ -3589,17 +4166,22 @@ if __name__ == "__main__":
 
     # 7. Bucle principal
     frame_idx = max(args.start_frame, first_valid_frame)
+    yolo_seg_masks = [None] * n_cams
     if frame_idx != args.start_frame:
         print(
             f"[INFO] start-frame ajustado de {args.start_frame} a {frame_idx} "
             "por offsets negativos."
         )
     print("\nControles:")
-    print("    n / space / enter  -> siguiente frame")
-    print("    a  -> +10 frames    d  -> +100 frames")
-    print("    v  -> recentrar vista 3D")
-    print("    r  -> reiniciar tracker")
-    print("    q / escape         -> salir\n")
+    if args.auto_play:
+        print("    auto-play activo   -> avanza sin esperar tecla")
+        print("    q / escape         -> salir si la ventana recibe tecla\n")
+    else:
+        print("    n / space / enter  -> siguiente frame")
+        print("    a  -> +10 frames    d  -> +100 frames")
+        print("    v  -> recentrar vista 3D")
+        print("    r  -> reiniciar tracker")
+        print("    q / escape         -> salir\n")
 
     while frame_idx < total_frames:
         if closed[0] or not plt.fignum_exists(fig.number):
@@ -3629,6 +4211,13 @@ if __name__ == "__main__":
 
         n_detected = sum(1 for kp in keypoints_all if kp is not None)
 
+        if args.show_yolo_seg:
+            if (frame_idx - args.start_frame) % args.yolo_seg_every == 0:
+                yolo_seg_masks = run_yolo_segmentation(frames, keypoints_all)
+            n_masks = sum(1 for mask in yolo_seg_masks if mask is not None)
+        else:
+            n_masks = 0
+
         active_kps, active_Ps, active_cams, tri3d, reproj_errs, tri_angles, mask_o2 = \
             prepare_frame_observations(
                 keypoints_all, Ps_all, cam_objects_all,
@@ -3643,6 +4232,7 @@ if __name__ == "__main__":
             reproj_errors     = reproj_errs,
             triangulation_angles = tri_angles,
             mask_o2           = mask_o2,
+            mask_infos        = yolo_seg_masks if args.show_yolo_seg else None,
         )
 
         counts = tracker.strategy_counts()
@@ -3661,15 +4251,26 @@ if __name__ == "__main__":
 
         print(
             f"Frame {frame_idx:05d} | cams={n_detected}/{n_cams} | "
+            f"seg={n_masks}/{n_cams} | "
             f"O2={n_o2:02d} O1={n_o1:02d} O0={n_o0:02d} | "
             f"{angle_txt} | {tracker.pose_ik_summary()}"
         )
+
+        should_display = (
+            not args.auto_play
+            or ((frame_idx - args.start_frame) % args.display_every == 0)
+        )
+        if not should_display:
+            frame_idx += args.step
+            continue
 
         # Dibujar videos 2D
         for ax in video_axes:
             ax.clear(); ax.axis("off")
         for i, (ax, frame, kp) in enumerate(zip(video_axes, frames, keypoints_all)):
             img = frame.copy()
+            if args.show_yolo_seg:
+                img = draw_yolo_mask_overlay(img, yolo_seg_masks[i])
             if kp is not None:
                 for jid in ACTIVE_JOINTS_SORTED:
                     if jid < kp.shape[0] and kp[jid, 2] >= args.conf_thresh:
@@ -3880,6 +4481,8 @@ if __name__ == "__main__":
             f"Cams con persona: {n_detected}/{n_cams}\n\n"
             f"OBSERVACION\n"
             f"  O2={n_o2:2d}  O1={n_o1:2d}  O0={n_o0:2d}\n\n"
+            f"YOLO seg: {n_masks}/{n_cams}"
+            f"{' on' if args.show_yolo_seg else ' off'}\n"
             f"Triang angle: {angle_txt}\n"
             f"Bone enforce: {'on' if not args.no_bone_enforce else 'off'}\n\n"
             f"Kalman: Qx{args.kalman_q_scale:g} Rx{args.kalman_r_scale:g} "
@@ -3906,12 +4509,15 @@ if __name__ == "__main__":
         fig.canvas.draw_idle()
         plt.pause(0.001)
 
-        # Esperar tecla
-        last_key[0] = None
-        while last_key[0] is None and not closed[0] and plt.fignum_exists(fig.number):
-            plt.pause(0.05)
-
-        key = str(last_key[0] or "").lower()
+        # Esperar tecla o avanzar automaticamente.
+        if args.auto_play:
+            key = str(last_key[0] or "").lower()
+            last_key[0] = None
+        else:
+            last_key[0] = None
+            while last_key[0] is None and not closed[0] and plt.fignum_exists(fig.number):
+                plt.pause(0.05)
+            key = str(last_key[0] or "").lower()
 
         if key in ["q", "escape"]:
             break
@@ -3950,6 +4556,8 @@ if __name__ == "__main__":
                 bone_enforce_tol = args.bone_tol,
                 bone_enforce_iters = args.bone_iters,
                 kalman_direct_blend = args.kalman_direct_blend,
+                o1_mask_gate_enabled = args.show_yolo_seg and not args.no_o1_mask_gate,
+                o1_mask_gate_margin_px = args.o1_mask_gate_margin_px,
             )
             view_center_3d[0] = None
             view_radius_3d[0] = None
