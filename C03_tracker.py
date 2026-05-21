@@ -2908,6 +2908,7 @@ def prepare_frame_observations(
 if __name__ == "__main__":
     import cv2
     import matplotlib.pyplot as plt
+    from mpl_toolkits.mplot3d import proj3d
 
     from C00_calibration import CameraRig
 
@@ -3145,11 +3146,46 @@ if __name__ == "__main__":
     closed   = [False]
     view_center_3d = [None]
     view_radius_3d = [None]
+    selected_joint = [None]
+    current_pose_display = [None]
+    current_valid_mask = [None]
 
     def on_key(ev):   last_key[0] = ev.key
     def on_close(ev): closed[0] = True
+    def on_click(ev):
+        if ev.inaxes is not ax3d or ev.x is None or ev.y is None:
+            return
+        pose_disp = current_pose_display[0]
+        valid = current_valid_mask[0]
+        if pose_disp is None or valid is None:
+            return
+
+        candidates = []
+        proj = ax3d.get_proj()
+        for jid in ACTIVE_JOINTS_SORTED:
+            if jid >= len(valid) or not valid[jid]:
+                continue
+            x2, y2, _ = proj3d.proj_transform(
+                pose_disp[jid, 0],
+                pose_disp[jid, 1],
+                pose_disp[jid, 2],
+                proj,
+            )
+            sx, sy = ax3d.transData.transform((x2, y2))
+            dist_px = float(np.hypot(sx - ev.x, sy - ev.y))
+            candidates.append((dist_px, jid))
+
+        if not candidates:
+            return
+
+        dist_px, jid = min(candidates, key=lambda item: item[0])
+        if dist_px <= 28.0:
+            selected_joint[0] = None if selected_joint[0] == jid else jid
+            last_key[0] = "__redraw__"
+
     fig.canvas.mpl_connect("key_press_event", on_key)
     fig.canvas.mpl_connect("close_event",     on_close)
+    fig.canvas.mpl_connect("button_press_event", on_click)
 
     plt.ion()
     plt.show(block=False)
@@ -3646,6 +3682,38 @@ if __name__ == "__main__":
                                      (int(kp[ja,0]), int(kp[ja,1])),
                                      (int(kp[jb,0]), int(kp[jb,1])),
                                      (0,200,0), 2)
+            sel_jid = selected_joint[0]
+            if sel_jid is not None and sel_jid < pose.shape[0] and np.all(np.isfinite(pose[sel_jid])):
+                uv_proj = cam_objects_all[i].project(pose[sel_jid])
+                u_proj, v_proj = int(round(uv_proj[0])), int(round(uv_proj[1]))
+                h, w = img.shape[:2]
+                in_img = 0 <= u_proj < w and 0 <= v_proj < h
+                if in_img:
+                    cv2.drawMarker(
+                        img,
+                        (u_proj, v_proj),
+                        (255, 0, 255),
+                        markerType=cv2.MARKER_CROSS,
+                        markerSize=22,
+                        thickness=2,
+                    )
+                    cv2.circle(img, (u_proj, v_proj), 10, (255, 0, 255), 2)
+                    label = JOINT_NAMES.get(sel_jid, f"J{sel_jid}")
+                    cv2.putText(
+                        img,
+                        f"{label} reproj",
+                        (min(u_proj + 12, w - 160), max(v_proj - 12, 18)),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.52,
+                        (255, 0, 255),
+                        2,
+                        cv2.LINE_AA,
+                    )
+                if kp is not None and sel_jid < kp.shape[0] and kp[sel_jid, 2] >= args.conf_thresh:
+                    u_det, v_det = int(round(kp[sel_jid, 0])), int(round(kp[sel_jid, 1]))
+                    cv2.circle(img, (u_det, v_det), 7, (0, 255, 255), 2)
+                    if in_img:
+                        cv2.line(img, (u_det, v_det), (u_proj, v_proj), (255, 0, 255), 1)
             ax.imshow(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
             ax.set_title(
                 f"Cam {args.cam_ids[i]} | fr {current_frame_numbers[i]}",
@@ -3657,6 +3725,8 @@ if __name__ == "__main__":
         ax3d.clear()
         valid = np.all(np.isfinite(pose), axis=1)
         pose_disp = xyz_to_display(pose)
+        current_pose_display[0] = pose_disp.copy()
+        current_valid_mask[0] = valid.copy()
 
         for jid in ACTIVE_JOINTS_SORTED:
             if not valid[jid]:
@@ -3665,6 +3735,25 @@ if __name__ == "__main__":
             key  = tracker._strategy_label(s)
             col  = STRATEGY_COLOR.get(base_strategy_key(key), "#888888")
             ax3d.scatter(*pose_disp[jid], color=col, s=25, zorder=5)
+            if selected_joint[0] == jid:
+                ax3d.scatter(
+                    *pose_disp[jid],
+                    color="#ff00ff",
+                    s=130,
+                    marker="o",
+                    edgecolors="black",
+                    linewidths=0.8,
+                    zorder=9,
+                )
+                ax3d.text(
+                    pose_disp[jid, 0],
+                    pose_disp[jid, 1],
+                    pose_disp[jid, 2],
+                    f" {JOINT_NAMES.get(jid, f'J{jid}')}",
+                    color="#ff00ff",
+                    fontsize=9,
+                    zorder=10,
+                )
 
         for ja, jb in ACTIVE_LINES:
             if valid[ja] and valid[jb]:
@@ -3764,6 +3853,26 @@ if __name__ == "__main__":
                 f"low={int(s.o1a2_low_confidence)} {s.o1a2_debug_reason}"
             )
 
+        selected_lines = []
+        sel_jid = selected_joint[0]
+        if sel_jid is not None:
+            selected_lines.append(
+                f"  {JOINT_NAMES.get(sel_jid, f'J{sel_jid}')} ({sel_jid})"
+            )
+            if sel_jid < pose.shape[0] and np.all(np.isfinite(pose[sel_jid])):
+                for ci, (cam_id, cam, kp) in enumerate(zip(args.cam_ids, cam_objects_all, keypoints_all)):
+                    uv_proj = cam.project(pose[sel_jid])
+                    line = f"  cam{cam_id}: reproj=({uv_proj[0]:.1f},{uv_proj[1]:.1f})"
+                    if kp is not None and sel_jid < kp.shape[0] and kp[sel_jid, 2] >= args.conf_thresh:
+                        uv_det = kp[sel_jid, :2]
+                        err = float(np.linalg.norm(uv_proj - uv_det))
+                        line += f" det=({uv_det[0]:.1f},{uv_det[1]:.1f}) err={err:.1f}px"
+                    else:
+                        line += " det=---"
+                    selected_lines.append(line)
+            else:
+                selected_lines.append("  posicion 3D no valida")
+
         txt = (
             f"FRAME: {frame_idx}\n"
             f"Video frames: "
@@ -3783,10 +3892,12 @@ if __name__ == "__main__":
             txt += f"  {k}: {v}\n"
         txt += "\nO1.A2 SIGN DEBUG\n"
         txt += "\n".join(o1a2_debug_lines)
+        txt += "\n\nJOINT SELECCIONADO\n"
+        txt += "\n".join(selected_lines) if selected_lines else "  click en un joint 3D"
         txt += "\n\nREPROY / ANGULO (O2)\n"
         txt += "\n".join(reproj_lines[:10]) if reproj_lines else "  sin triangulacion"
         txt += "\n\nCONTROLES\n"
-        txt += "  n/space: siguiente\n  a: +10  d: +100\n  v: recentrar vista\n  r: reiniciar  q: salir"
+        txt += "  click 3D: reproyectar joint\n  n/space: siguiente\n  a: +10  d: +100\n  v: recentrar vista\n  r: reiniciar  q: salir"
 
         ax_txt.text(0.02, 0.98, txt, va="top", ha="left",
                     fontsize=8.5, family="monospace",
@@ -3804,6 +3915,8 @@ if __name__ == "__main__":
 
         if key in ["q", "escape"]:
             break
+        elif key == "__redraw__":
+            pass
         elif key == "a":
             frame_idx += 10
         elif key == "d":
