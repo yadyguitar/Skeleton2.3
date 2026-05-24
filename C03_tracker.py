@@ -132,16 +132,18 @@ O1A1_TEMPORAL_QUALITY_MIN: float = 0.60
 O1A1_ALPHA_Z: float = 1.0
 O1A1_ALPHA_ACC: float = 0.35
 
-# Energia O1.A1 con silueta YOLO. Cada sigma normaliza unidades distintas.
-SIGMA_SIL_PX: float = 10.0
-SIGMA_COV: float = 0.2
+# Energia O1.A1 con mascara/reproyeccion. Cada sigma normaliza unidades distintas.
+SIGMA_COV: float = 0.15
+SIGMA_COV_ELBOW_WRIST: float = 0.30
 SIGMA_CONE_MIN_RAD: float = np.deg2rad(0.35)
-SIGMA_BONE_M: float = 0.02
+SIGMA_BONE_M: float = 0.07
 SIGMA_DIR: float = 0.1
 SIGMA_TEMP_M: float = 0.05
-DECAY_PER_FRAME: float = 0.01
-O1A1_MASK_SEGMENT_SAMPLES: int = 1
-O1A1_MASK_SPHERE_SAMPLES: int = 48
+SIGMA_REPROJ_PX: float = 3.0
+SIGMA_LAST_EP: float = 5.0
+O1A1_MAX_ACCEPTED_EP: float = 5.0
+O1A1_MASK_SEGMENT_SAMPLES: int = 2
+O1A1_MASK_SPHERE_SAMPLES: int = 95
 
 O1A1_SIGMA_ACC_BY_JOINT: dict[int, float] = {
     0: 0.060,    # Nose
@@ -295,6 +297,7 @@ class JointState:
         best_anchor      : mejor ancla O2 individual (compatibilidad y fallback)
         anchor_candidates: todos los joints O2 disponibles para este joint
         best_anchor_pair : par (a, b) de anclas strong preferido si ambas son A2
+        obs_uv           : keypoint 2D observado usado para O1
         ray_camera_id    : indice/id de camara usada para O1
         ray_cone_half_angle_rad: apertura del cono de incertidumbre O1
         o1a2_sign_memory : signo estable persistente para resolver ambiguedad O1.A2
@@ -304,6 +307,8 @@ class JointState:
         o1a2_used_sign   : True si el desempate uso o1a2_sign_memory
         o1a2_used_fallback: True si no se pudo usar interseccion/signo estable
         o1a1_metrics     : diagnostico del optimizador O1.A1, si se uso
+        o1a1_last_ep     : ultimo costo E(p) aceptado para modular terminos temporales
+        o1a1_unreliable  : True si O1.A1 se rechazo por E(p) alto
     """
     joint_id:          int
     obs_level:         ObsLevel    = ObsLevel.O0
@@ -330,6 +335,7 @@ class JointState:
     best_anchor:       Optional[int] = None
     anchor_candidates: list = field(default_factory=list)   # list[int] -- todos los A2
     best_anchor_pair:  Optional[tuple] = None               # (int, int) o None
+    obs_uv:            np.ndarray = field(default_factory=lambda: np.full(2, np.nan))
     ray_camera_id:     Optional[int] = None
     ray_cone_half_angle_rad: float = np.nan
     o1a2_sign_memory:  Optional[int] = None
@@ -341,6 +347,8 @@ class JointState:
     o1a2_low_confidence: bool = False
     o1a2_debug_reason: str = ""
     o1a1_metrics: dict = field(default_factory=dict)
+    o1a1_last_ep: float = 0.0
+    o1a1_unreliable: bool = False
 
     def reset_frame(self):
         """Limpia campos que se recalculan en cada frame."""
@@ -360,6 +368,7 @@ class JointState:
         self.best_anchor      = None
         self.anchor_candidates = []
         self.best_anchor_pair = None
+        self.obs_uv           = np.full(2, np.nan)
         self.o1a2_sign_current = None
         self.o1a2_sign_previous = self.o1a2_sign_memory
         self.o1a2_geometry_quality = np.nan
@@ -368,6 +377,7 @@ class JointState:
         self.o1a2_low_confidence = False
         self.o1a2_debug_reason = ""
         self.o1a1_metrics = {}
+        self.o1a1_unreliable = False
         # position, frames_stable y memoria triangulada se mantienen del frame anterior
         # o1a2_sign_memory tambien se mantiene como historial estable
 
@@ -602,41 +612,75 @@ def cone_sphere_shell_candidates(
     n_cone_dirs: int,
 ) -> tuple[np.ndarray, str]:
     """
-    Genera candidatos desde la interseccion cono-rayo con esfera/shell anatomica.
+    Genera semillas LM desde el vector perpendicular ancla-cono.
 
-    Para cada direccion dentro del cono se intersecta el rayo
-    ro + t d con esferas centradas en el ancla de radio L +/- offsets.
+    Para cada direccion del cono se encuentra el punto q = ro + t d mas cercano
+    al ancla. El vector anchor->q define la direccion anatomica inicial; se
+    proyecta a la esfera ||p-anchor|| = L y se agregan desviaciones locales.
     """
     anchor = np.asarray(anchor, dtype=float).reshape(3)
     ro, rd, ray_ok = _normalize_ray(ray_origin, ray_dir)
     if not ray_ok:
         return np.empty((0, 3), dtype=float), "invalid_ray"
 
-    radial_offsets = SIGMA_BONE_M * np.array([-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0])
-    radii = np.maximum(float(bone_length) + radial_offsets, 1e-6)
-    dirs = _cone_directions(rd, half_angle, n_cone_dirs)
+    radius = float(max(bone_length, 1e-6))
+    seed_dirs = max(8, min(int(n_cone_dirs), 24))
+    dirs = _cone_directions(rd, half_angle, seed_dirs)
     oc = ro - anchor
-    points = []
+    points: list[np.ndarray] = []
+    intersections: list[np.ndarray] = []
+    c = float(np.dot(oc, oc) - radius * radius)
 
-    for radius in radii:
-        c = float(np.dot(oc, oc) - radius * radius)
-        for d in dirs:
-            b = 2.0 * float(np.dot(d, oc))
-            disc = b * b - 4.0 * c
-            if disc < 0.0:
-                continue
+    radial_offsets = SIGMA_BONE_M * np.array([-1.0, 0.0, 1.0])
+    angular_offsets = np.array([0.0, 0.35, 0.7]) * max(float(half_angle), np.deg2rad(1.0))
+    theta = np.linspace(0.0, 2.0 * np.pi, 8, endpoint=False)
+
+    for d in dirs:
+        # Intersecciones exactas se conservan como buenas semillas, pero ya no
+        # son el unico origen de la busqueda.
+        b = 2.0 * float(np.dot(d, oc))
+        disc = b * b - 4.0 * c
+        if disc >= 0.0:
             sqrt_disc = float(np.sqrt(max(disc, 0.0)))
             for t in ((-b - sqrt_disc) / 2.0, (-b + sqrt_disc) / 2.0):
                 if t >= 0.0:
-                    points.append(ro + t * d)
+                    intersections.append(ro + t * d)
+
+        t_closest = max(float(np.dot(anchor - ro, d)), 0.0)
+        q = ro + t_closest * d
+        q_vec = q - anchor
+        base_norm = float(np.linalg.norm(q_vec))
+        if base_norm < 1e-9:
+            base_norm = 1.0
+            q_vec = d
+        base_dir = q_vec / base_norm
+        u, v = _orthonormal_basis_from_axis(base_dir)
+        for r_offset in radial_offsets:
+            local_radius = max(radius + float(r_offset), 1e-6)
+            for ang in angular_offsets:
+                if ang <= 1e-12:
+                    points.append(anchor + local_radius * base_dir)
+                    continue
+                for th in theta:
+                    direction = (
+                        np.cos(ang) * base_dir
+                        + np.sin(ang) * (np.cos(th) * u + np.sin(th) * v)
+                    )
+                    direction /= max(float(np.linalg.norm(direction)), 1e-12)
+                    points.append(anchor + local_radius * direction)
+
+    if intersections:
+        points.extend(intersections)
+        source = "lm_seed_perpendicular_cone_plus_intersections"
+    else:
+        source = "lm_seed_perpendicular_cone"
 
     if not points:
-        return np.empty((0, 3), dtype=float), "cone_sphere_empty"
+        return np.empty((0, 3), dtype=float), "cone_perpendicular_empty"
 
     candidates = np.asarray(points, dtype=float)
-    # Quitar duplicados aproximados de intersecciones tangenciales/repetidas.
     _, unique_idx = np.unique(np.round(candidates, 6), axis=0, return_index=True)
-    return candidates[np.sort(unique_idx)], "cone_sphere_shell"
+    return candidates[np.sort(unique_idx)], source
 
 
 def _initial_guess(
@@ -851,6 +895,10 @@ def estimate_o1a1_position(
         float(np.dot(estimated - ro, rd) - np.dot(prev - ro, rd))
         if prev is not None else np.nan
     )
+    best_vec = estimated - ro
+    best_vec_norm = max(float(np.linalg.norm(best_vec)), 1e-9)
+    best_alpha = float(np.arccos(np.clip(np.dot(best_vec, rd) / best_vec_norm, -1.0, 1.0)))
+
     metrics = {
         "converged": True,
         "iterations": 1,
@@ -950,6 +998,28 @@ def choose_mask_camera_info(
     return None, None, -1
 
 
+def choose_observation_camera(
+    state: JointState,
+    cam_objects: Optional[list],
+) -> tuple[Optional[object], int]:
+    """Encuentra la camara que produjo el rayo/keypoint O1 del joint."""
+    if not cam_objects or state.ray_camera_id is None:
+        return None, -1
+    for idx, cam in enumerate(cam_objects):
+        if getattr(cam, "camera_id", idx) == state.ray_camera_id:
+            return cam, idx
+    if isinstance(state.ray_camera_id, int) and 0 <= state.ray_camera_id < len(cam_objects):
+        return cam_objects[state.ray_camera_id], int(state.ray_camera_id)
+    return None, -1
+
+
+def sigma_cov_for_joint(joint_id: int) -> float:
+    """Cobertura mas permisiva en codos y munecas, estricta en el resto."""
+    if int(joint_id) in (3, 4, 6, 7):  # RElbow, RWrist, LElbow, LWrist
+        return SIGMA_COV_ELBOW_WRIST
+    return SIGMA_COV
+
+
 def estimate_o1a1_position_mask_energy(
     state: JointState,
     anchor_state: JointState,
@@ -963,7 +1033,7 @@ def estimate_o1a1_position_mask_energy(
     previous_anchor_position: Optional[np.ndarray] = None,
     cone_half_angle_rad: Optional[float] = None,
 ) -> tuple[np.ndarray, dict]:
-    """O1.A1 con energia normalizada por sigmas y evidencia de silueta YOLO."""
+    """O1.A1 con energia E_cov + E_reproj + E_bone + E_dir + E_temp."""
     anchor = np.asarray(anchor_3d, dtype=float).reshape(3)
     ro, rd, ray_ok = _normalize_ray(ray_origin, ray_dir)
     L = float(max(bone_length, 1e-9))
@@ -1007,31 +1077,95 @@ def estimate_o1a1_position_mask_energy(
 
     mask_info, mask_cam, mask_cam_idx = choose_mask_camera_info(mask_infos, cam_objects, 2)
     mask = mask_info.get("mask") if mask_info else None
-    sdt = mask_info.get("sdt") if mask_info else None
     mask_conf = float(mask_info.get("conf", 0.0)) if mask_info else 0.0
-    if mask is None or sdt is None:
+    if mask is None:
         mask_conf = 0.0
+    obs_cam, obs_cam_idx = choose_observation_camera(state, cam_objects)
+    obs_uv = (
+        np.asarray(state.obs_uv, dtype=float).reshape(2)
+        if np.all(np.isfinite(state.obs_uv))
+        else None
+    )
 
     anchor_conf = o1a1_anchor_weight(anchor_state)
     joint_conf = _bounded_weight(state.obs_conf, default=0.75)
-    k = int(max(state.frames_since_triangulated or 0, 0))
-    decay = max(0.0, 1.0 - DECAY_PER_FRAME * k)
+    sigma_cov = sigma_cov_for_joint(state.joint_id)
+    last_ep = float(state.o1a1_last_ep) if np.isfinite(state.o1a1_last_ep) else 0.0
+    temporal_gate = max(0.0, 1.0 - (last_ep / SIGMA_LAST_EP) ** 2)
 
-    total = np.zeros(len(candidates), dtype=float)
-    terms = {name: np.zeros(len(candidates), dtype=float)
-             for name in ("sil", "cov", "cone", "bone", "dir", "temp")}
-    valid_sil = np.zeros(len(candidates), dtype=bool)
-    valid_cov = np.zeros(len(candidates), dtype=bool)
+    prev_dir = None
+    if prev is not None and prev_anchor is not None:
+        prev_dir = prev - prev_anchor
+        prev_norm = np.linalg.norm(prev_dir)
+        if prev_norm > 1e-9:
+            prev_dir = prev_dir / prev_norm
+        else:
+            prev_dir = None
 
-    if mask_conf > 0.0 and mask_cam is not None:
-        for i, p in enumerate(candidates):
-            uv, ok = project_point_safe(mask_cam, p)
-            if ok:
-                sdt_val, in_frame = bilinear_sample_image(sdt, uv)
-                if in_frame:
-                    valid_sil[i] = True
-                    terms["sil"][i] = (mask_conf / (SIGMA_SIL_PX**2)) * max(0.0, sdt_val) ** 2
+    def energy_for_points(points: np.ndarray) -> tuple[np.ndarray, dict[str, np.ndarray], np.ndarray]:
+        points = np.asarray(points, dtype=float).reshape(-1, 3)
+        n = len(points)
+        terms = {
+            name: np.zeros(n, dtype=float)
+            for name in ("cov", "reproj", "bone", "dir", "temp")
+        }
+        valid_cov = np.zeros(n, dtype=bool)
 
+        if mask_conf > 0.0 and mask_cam is not None:
+            for i, p in enumerate(points):
+                coverage, has_cov = projected_segment_coverage(
+                    mask_cam,
+                    mask,
+                    anchor,
+                    p,
+                    n_samples=O1A1_MASK_SEGMENT_SAMPLES,
+                )
+                if has_cov:
+                    valid_cov[i] = True
+                    terms["cov"][i] = (
+                        anchor_conf * mask_conf
+                        * ((1.0 - coverage) / sigma_cov) ** 2
+                    )
+
+        if obs_cam is not None and obs_uv is not None:
+            for i, p in enumerate(points):
+                uv_proj, ok = project_point_safe(obs_cam, p)
+                if ok:
+                    err_px = float(np.linalg.norm(uv_proj - obs_uv))
+                    terms["reproj"][i] = joint_conf * (err_px / SIGMA_REPROJ_PX) ** 2
+                else:
+                    terms["reproj"][i] = 1e9
+
+        bone_dists = np.linalg.norm(points - anchor, axis=1)
+        terms["bone"] = anchor_conf * ((bone_dists - L) / SIGMA_BONE_M) ** 2
+
+        if temporal_gate > 0.0 and prev_dir is not None:
+            cur_dir = points - anchor
+            cur_norm = np.linalg.norm(cur_dir, axis=1)
+            ok = cur_norm > 1e-9
+            cur_unit = np.zeros_like(cur_dir)
+            cur_unit[ok] = cur_dir[ok] / cur_norm[ok, None]
+            terms["dir"] = temporal_gate * np.sum(
+                ((cur_unit - prev_dir) / SIGMA_DIR) ** 2,
+                axis=1,
+            )
+
+        if temporal_gate > 0.0 and prev is not None:
+            terms["temp"] = temporal_gate * np.sum(
+                ((points - prev) / SIGMA_TEMP_M) ** 2,
+                axis=1,
+            )
+
+        total = np.zeros(n, dtype=float)
+        for values in terms.values():
+            total += values
+        return total, terms, valid_cov
+
+    def residual_vector(point: np.ndarray) -> np.ndarray:
+        p = np.asarray(point, dtype=float).reshape(3)
+        residuals: list[float] = []
+
+        if mask_conf > 0.0 and mask_cam is not None:
             coverage, has_cov = projected_segment_coverage(
                 mask_cam,
                 mask,
@@ -1040,73 +1174,124 @@ def estimate_o1a1_position_mask_energy(
                 n_samples=O1A1_MASK_SEGMENT_SAMPLES,
             )
             if has_cov:
-                valid_cov[i] = True
-                terms["cov"][i] = (
-                    (anchor_conf * mask_conf / (SIGMA_COV**2))
-                    * (1.0 - coverage) ** 2
+                residuals.append(
+                    np.sqrt(anchor_conf * mask_conf) * (1.0 - coverage) / sigma_cov
                 )
 
-    cand_vec = candidates - ro
-    cand_norm = np.linalg.norm(cand_vec, axis=1)
-    valid_depth = cand_norm > 1e-9
-    cos_angles = np.full(len(candidates), -1.0)
-    cos_angles[valid_depth] = (cand_vec[valid_depth] @ rd) / cand_norm[valid_depth]
-    alphas = np.arccos(np.clip(cos_angles, -1.0, 1.0))
-    sigma_cone = max(alpha_max, SIGMA_CONE_MIN_RAD)
-    terms["cone"] = (joint_conf / (sigma_cone**2)) * np.maximum(0.0, alphas - alpha_max) ** 2
+        if obs_cam is not None and obs_uv is not None:
+            uv_proj, ok = project_point_safe(obs_cam, p)
+            if ok:
+                reproj_res = np.sqrt(joint_conf) * (uv_proj - obs_uv) / SIGMA_REPROJ_PX
+                residuals.extend(reproj_res.tolist())
+            else:
+                residuals.extend([1e4, 1e4])
 
-    bone_dists = np.linalg.norm(candidates - anchor, axis=1)
-    terms["bone"] = ((bone_dists - L) ** 2) / (SIGMA_BONE_M**2)
+        residuals.append(
+            np.sqrt(anchor_conf) * (np.linalg.norm(p - anchor) - L) / SIGMA_BONE_M
+        )
 
-    if prev is not None and prev_anchor is not None:
-        prev_dir = prev - prev_anchor
-        prev_norm = np.linalg.norm(prev_dir)
-        if prev_norm > 1e-9:
-            prev_dir = prev_dir / prev_norm
-            cur_dir = candidates - anchor
-            cur_norm = np.linalg.norm(cur_dir, axis=1)
-            ok = cur_norm > 1e-9
-            cur_unit = np.zeros_like(cur_dir)
-            cur_unit[ok] = cur_dir[ok] / cur_norm[ok, None]
-            terms["dir"] = (decay / (SIGMA_DIR**2)) * np.sum((cur_unit - prev_dir) ** 2, axis=1)
+        if temporal_gate > 0.0 and prev_dir is not None:
+            cur_vec = p - anchor
+            cur_norm = float(np.linalg.norm(cur_vec))
+            if cur_norm > 1e-9:
+                residuals.extend(
+                    (np.sqrt(temporal_gate) * (cur_vec / cur_norm - prev_dir) / SIGMA_DIR).tolist()
+                )
 
-    if prev is not None:
-        terms["temp"] = (decay / (SIGMA_TEMP_M**2)) * np.sum((candidates - prev) ** 2, axis=1)
+        if temporal_gate > 0.0 and prev is not None:
+            residuals.extend(
+                (np.sqrt(temporal_gate) * (p - prev) / SIGMA_TEMP_M).tolist()
+            )
 
-    for values in terms.values():
-        total += values
+        return np.asarray(residuals, dtype=float)
+
+    total, terms, valid_cov = energy_for_points(candidates)
 
     depths = (candidates - ro) @ rd
     total = np.where(depths >= 0.0, total, np.inf)
+    finite = np.isfinite(total)
+    if not np.any(finite):
+        total, terms, valid_cov = energy_for_points(candidates)
+        finite = np.isfinite(total)
+    top_count = min(5, int(np.sum(finite)))
+    if top_count > 0:
+        top_idx = np.argsort(total[finite])[:top_count]
+        finite_indices = np.flatnonzero(finite)
+        refined_points = []
+        for idx in finite_indices[top_idx]:
+            try:
+                residual0 = residual_vector(candidates[idx])
+                use_lm = residual0.size >= 3
+                if use_lm:
+                    result = least_squares(
+                        residual_vector,
+                        candidates[idx],
+                        method="lm",
+                        max_nfev=25,
+                        ftol=1e-4,
+                        xtol=1e-4,
+                        gtol=1e-4,
+                    )
+                else:
+                    result = least_squares(
+                        residual_vector,
+                        candidates[idx],
+                        method="trf",
+                        max_nfev=25,
+                        x_scale=max(SIGMA_TEMP_M, 1e-3),
+                        ftol=1e-4,
+                        xtol=1e-4,
+                        gtol=1e-4,
+                    )
+                if result.success and np.all(np.isfinite(result.x)):
+                    refined_points.append(result.x)
+            except Exception:
+                pass
+        if refined_points:
+            candidates = np.vstack([candidates, np.asarray(refined_points, dtype=float)])
+            total, terms, valid_cov = energy_for_points(candidates)
+            depths = (candidates - ro) @ rd
+            total = np.where(depths >= 0.0, total, np.inf)
+
     best_idx = int(np.nanargmin(total))
     estimated = np.asarray(candidates[best_idx], dtype=float)
+    best_cost = float(total[best_idx])
+    best_vec = estimated - ro
+    best_vec_norm = max(float(np.linalg.norm(best_vec)), 1e-9)
+    best_alpha = float(np.arccos(np.clip(np.dot(best_vec, rd) / best_vec_norm, -1.0, 1.0)))
 
     metrics = {
         "converged": True,
         "iterations": 1,
-        "reason": "mask_energy",
+        "reason": "energy_reformulated",
         "candidate_source": candidate_source,
         "n_candidates": int(len(candidates)),
-        "cost": float(total[best_idx]),
+        "cost": best_cost,
         "residuals": {name: float(values[best_idx]) for name, values in terms.items()},
-        "feasible": bool(np.isfinite(total[best_idx])),
+        "feasible": bool(np.isfinite(total[best_idx]) and best_cost <= O1A1_MAX_ACCEPTED_EP),
         "mask_camera_index": int(mask_cam_idx),
         "mask_conf": float(mask_conf),
         "anchor_conf": float(anchor_conf),
         "joint_conf": float(joint_conf),
-        "decay": float(decay),
-        "frames_since_o2": int(k),
-        "cone_angle_deg": float(np.degrees(alphas[best_idx])),
+        "sigma_cov": float(sigma_cov),
+        "last_ep": float(last_ep),
+        "temporal_gate": float(temporal_gate),
+        "max_accepted_ep": float(O1A1_MAX_ACCEPTED_EP),
+        "cone_angle_deg": float(np.degrees(best_alpha)),
         "cone_half_angle_deg": float(np.degrees(alpha_max)),
-        "cone_violation_deg": float(np.degrees(max(0.0, alphas[best_idx] - alpha_max))),
+        "cone_violation_deg": float(np.degrees(max(0.0, best_alpha - alpha_max))),
         "bone_residual": float(np.linalg.norm(estimated - anchor) - L),
         "depth_residual": (
             float(np.dot(estimated - ro, rd) - np.dot(prev - ro, rd))
             if prev is not None else np.nan
         ),
         "kalman_residual": np.nan,
-        "silhouette_available": bool(valid_sil[best_idx]),
         "coverage_available": bool(valid_cov[best_idx]),
+        "reproj_error_px": (
+            float(np.sqrt(terms["reproj"][best_idx] * (SIGMA_REPROJ_PX**2) / max(joint_conf, 1e-9)))
+            if obs_cam is not None and obs_uv is not None else np.nan
+        ),
+        "unreliable": bool(best_cost > O1A1_MAX_ACCEPTED_EP),
     }
     return estimated.astype(float), metrics
 
@@ -2140,6 +2325,11 @@ def infer_O1_A1(
     metrics["acc_sigma_m"] = acc_sigma
     metrics["acc_history_quality"] = acc_history_quality
     state.o1a1_metrics = metrics
+    state.o1a1_last_ep = float(metrics.get("cost", 0.0)) if np.isfinite(metrics.get("cost", 0.0)) else 0.0
+    state.o1a1_unreliable = bool(metrics.get("unreliable", False))
+    if state.o1a1_unreliable:
+        metrics["kalman_updated"] = False
+        return np.full(3, np.nan)
     update_o1a1_temporal_reference(
         state,
         estimated,
@@ -2222,6 +2412,11 @@ def infer_O1_A1_wrist_from_elbow_nearest_camera(
     metrics["acc_sigma_m"] = acc_sigma
     metrics["acc_history_quality"] = acc_history_quality
     state.o1a1_metrics = metrics
+    state.o1a1_last_ep = float(metrics.get("cost", 0.0)) if np.isfinite(metrics.get("cost", 0.0)) else 0.0
+    state.o1a1_unreliable = bool(metrics.get("unreliable", False))
+    if state.o1a1_unreliable:
+        metrics["kalman_updated"] = False
+        return np.full(3, np.nan)
     update_o1a1_temporal_reference(
         state,
         estimated,
@@ -2884,6 +3079,8 @@ class BodyTracker:
                 s.triangulation_angle_deg = triangulation_angles.get(jid, np.nan)
                 s.last_triangulated_position = s.obs_3d.copy()
                 s.frames_since_triangulated = 0
+                s.o1a1_last_ep = 0.0
+                s.o1a1_unreliable = False
                 confs = [
                     float(kp[jid, 2])
                     for kp in keypoints_per_cam
@@ -2920,6 +3117,7 @@ class BodyTracker:
                     s.obs_conf = float(best_conf)
                     kp = keypoints_per_cam[best_cam_idx]
                     uv = kp[jid, :2]
+                    s.obs_uv = np.asarray(uv, dtype=float).reshape(2).copy()
                     cam = cam_objects[best_cam_idx]
                     if hasattr(cam, 'unproject_ray'):
                         origin, direction = cam.unproject_ray(uv)
