@@ -197,8 +197,8 @@ ANCHOR_RULES: dict[int, dict] = {
     7:  {"anchors": [6],         "pairs": []},           # LWrist
 
     # Caderas
-    9:  {"anchors": [12, 10],    "pairs": []},   # RHip
-    12: {"anchors": [9, 13],     "pairs": []},    # LHip
+    9:  {"anchors": [ 10],    "pairs": []},   # RHip
+    12: {"anchors": [ 13],     "pairs": []},    # LHip
 
     # Rodillas
     10: {"anchors": [9, 11],        "pairs": [(9, 11)]},    # RKnee
@@ -610,13 +610,15 @@ def cone_sphere_shell_candidates(
     ray_dir: np.ndarray,
     half_angle: float,
     n_cone_dirs: int,
+    previous_position: Optional[np.ndarray] = None,
 ) -> tuple[np.ndarray, str]:
     """
-    Genera semillas LM desde el vector perpendicular ancla-cono.
+    Genera semillas LM desde la interseccion cilindro-rayo + esfera anatomica.
 
-    Para cada direccion del cono se encuentra el punto q = ro + t d mas cercano
-    al ancla. El vector anchor->q define la direccion anatomica inicial; se
-    proyecta a la esfera ||p-anchor|| = L y se agregan desviaciones locales.
+    El cilindro tiene eje en el rayo observado y radio igual a la distancia
+    minima entre el rayo y el ancla. Se muestrean cilindros internos hasta ese
+    radio para aproximar el volumen de busqueda. Si hay posicion previa, las
+    semillas se ordenan desde la mas cercana a esa region temporal.
     """
     anchor = np.asarray(anchor, dtype=float).reshape(3)
     ro, rd, ray_ok = _normalize_ray(ray_origin, ray_dir)
@@ -624,63 +626,72 @@ def cone_sphere_shell_candidates(
         return np.empty((0, 3), dtype=float), "invalid_ray"
 
     radius = float(max(bone_length, 1e-6))
-    seed_dirs = max(8, min(int(n_cone_dirs), 24))
-    dirs = _cone_directions(rd, half_angle, seed_dirs)
-    oc = ro - anchor
+    t_anchor = max(float(np.dot(anchor - ro, rd)), 0.0)
+    ray_foot = ro + t_anchor * rd
+    cylinder_radius = float(np.linalg.norm(anchor - ray_foot))
+    if cylinder_radius < 1e-6:
+        cylinder_radius = max(
+            0.01,
+            abs(t_anchor) * np.tan(max(float(half_angle), np.deg2rad(0.35))),
+        )
+
+    u, v = _orthonormal_basis_from_axis(rd)
+    theta_count = max(16, min(int(n_cone_dirs), 48))
+    theta = np.linspace(0.0, 2.0 * np.pi, theta_count, endpoint=False)
+    radius_fracs = np.array([0.0, 0.25, 0.5, 0.75, 1.0], dtype=float)
+    sphere_offsets = SIGMA_BONE_M * np.array([-1.0, 0.0, 1.0])
+
     points: list[np.ndarray] = []
-    intersections: list[np.ndarray] = []
-    c = float(np.dot(oc, oc) - radius * radius)
+    for cyl_frac in radius_fracs:
+        cyl_radius = cylinder_radius * float(cyl_frac)
+        if cyl_radius <= 1e-12:
+            directions = [u]
+        else:
+            directions = [np.cos(th) * u + np.sin(th) * v for th in theta]
 
-    radial_offsets = SIGMA_BONE_M * np.array([-1.0, 0.0, 1.0])
-    angular_offsets = np.array([0.0, 0.35, 0.7]) * max(float(half_angle), np.deg2rad(1.0))
-    theta = np.linspace(0.0, 2.0 * np.pi, 8, endpoint=False)
+        for radial_dir in directions:
+            radial_dir = np.asarray(radial_dir, dtype=float).reshape(3)
+            radial_dir /= max(float(np.linalg.norm(radial_dir)), 1e-12)
+            cyl_base = ro + cyl_radius * radial_dir
+            base_vec = cyl_base - anchor
+            b = 2.0 * float(np.dot(rd, base_vec))
 
-    for d in dirs:
-        # Intersecciones exactas se conservan como buenas semillas, pero ya no
-        # son el unico origen de la busqueda.
-        b = 2.0 * float(np.dot(d, oc))
-        disc = b * b - 4.0 * c
-        if disc >= 0.0:
-            sqrt_disc = float(np.sqrt(max(disc, 0.0)))
-            for t in ((-b - sqrt_disc) / 2.0, (-b + sqrt_disc) / 2.0):
-                if t >= 0.0:
-                    intersections.append(ro + t * d)
-
-        t_closest = max(float(np.dot(anchor - ro, d)), 0.0)
-        q = ro + t_closest * d
-        q_vec = q - anchor
-        base_norm = float(np.linalg.norm(q_vec))
-        if base_norm < 1e-9:
-            base_norm = 1.0
-            q_vec = d
-        base_dir = q_vec / base_norm
-        u, v = _orthonormal_basis_from_axis(base_dir)
-        for r_offset in radial_offsets:
-            local_radius = max(radius + float(r_offset), 1e-6)
-            for ang in angular_offsets:
-                if ang <= 1e-12:
-                    points.append(anchor + local_radius * base_dir)
+            for sphere_offset in sphere_offsets:
+                sphere_radius = max(radius + float(sphere_offset), 1e-6)
+                c = float(np.dot(base_vec, base_vec) - sphere_radius * sphere_radius)
+                disc = b * b - 4.0 * c
+                if disc < 0.0:
                     continue
-                for th in theta:
-                    direction = (
-                        np.cos(ang) * base_dir
-                        + np.sin(ang) * (np.cos(th) * u + np.sin(th) * v)
-                    )
-                    direction /= max(float(np.linalg.norm(direction)), 1e-12)
-                    points.append(anchor + local_radius * direction)
+                sqrt_disc = float(np.sqrt(max(disc, 0.0)))
+                for t in ((-b - sqrt_disc) / 2.0, (-b + sqrt_disc) / 2.0):
+                    if t >= 0.0:
+                        points.append(cyl_base + t * rd)
 
-    if intersections:
-        points.extend(intersections)
-        source = "lm_seed_perpendicular_cone_plus_intersections"
-    else:
-        source = "lm_seed_perpendicular_cone"
+    source = "lm_seed_cylinder_sphere_volume"
 
     if not points:
-        return np.empty((0, 3), dtype=float), "cone_perpendicular_empty"
+        base_vec = ray_foot - anchor
+        base_norm = float(np.linalg.norm(base_vec))
+        if base_norm < 1e-9:
+            base_vec = u
+            base_norm = 1.0
+        points.append(anchor + radius * base_vec / base_norm)
+        source = "fallback_cylinder_closest_sphere"
 
     candidates = np.asarray(points, dtype=float)
     _, unique_idx = np.unique(np.round(candidates, 6), axis=0, return_index=True)
-    return candidates[np.sort(unique_idx)], source
+    candidates = candidates[np.sort(unique_idx)]
+
+    prev = (
+        np.asarray(previous_position, dtype=float).reshape(3)
+        if previous_position is not None and np.all(np.isfinite(previous_position))
+        else None
+    )
+    if prev is not None and len(candidates) > 1:
+        order = np.argsort(np.linalg.norm(candidates - prev, axis=1))
+        candidates = candidates[order]
+
+    return candidates, source
 
 
 def _initial_guess(
@@ -1067,6 +1078,7 @@ def estimate_o1a1_position_mask_energy(
         ray_dir=rd,
         half_angle=alpha_max,
         n_cone_dirs=O1A1_MASK_SPHERE_SAMPLES,
+        previous_position=prev,
     )
     if len(candidates) == 0:
         # Si por ruido no hay cruce cono-shell, caer a la esfera completa mantiene
@@ -1215,10 +1227,14 @@ def estimate_o1a1_position_mask_energy(
         finite = np.isfinite(total)
     top_count = min(5, int(np.sum(finite)))
     if top_count > 0:
-        top_idx = np.argsort(total[finite])[:top_count]
         finite_indices = np.flatnonzero(finite)
+        if prev is not None:
+            start_indices = finite_indices[:top_count]
+        else:
+            top_idx = np.argsort(total[finite])[:top_count]
+            start_indices = finite_indices[top_idx]
         refined_points = []
-        for idx in finite_indices[top_idx]:
+        for idx in start_indices:
             try:
                 residual0 = residual_vector(candidates[idx])
                 use_lm = residual0.size >= 3
