@@ -136,7 +136,7 @@ O1A1_ALPHA_ACC: float = 0.35
 SIGMA_COV: float = 0.15
 SIGMA_COV_ELBOW_WRIST: float = 0.30
 SIGMA_CONE_MIN_RAD: float = np.deg2rad(0.35)
-SIGMA_BONE_M: float = 0.07
+SIGMA_BONE_M: float = 0.05
 SIGMA_DIR: float = 0.1
 SIGMA_TEMP_M: float = 0.05
 SIGMA_REPROJ_PX: float = 3.0
@@ -197,8 +197,8 @@ ANCHOR_RULES: dict[int, dict] = {
     7:  {"anchors": [6],         "pairs": []},           # LWrist
 
     # Caderas
-    9:  {"anchors": [ 10],    "pairs": []},   # RHip
-    12: {"anchors": [ 13],     "pairs": []},    # LHip
+    9:  {"anchors": [ 12,10],    "pairs": [(12,19)]},   # RHip
+    12: {"anchors": [ 9,13],     "pairs": [(9, 13)]},    # LHip
 
     # Rodillas
     10: {"anchors": [9, 11],        "pairs": [(9, 11)]},    # RKnee
@@ -1042,6 +1042,7 @@ def estimate_o1a1_position_mask_energy(
     mask_infos: Optional[list[Optional[dict]]] = None,
     previous_position: Optional[np.ndarray] = None,
     previous_anchor_position: Optional[np.ndarray] = None,
+    kalman_position: Optional[np.ndarray] = None,
     cone_half_angle_rad: Optional[float] = None,
 ) -> tuple[np.ndarray, dict]:
     """O1.A1 con energia E_cov + E_reproj + E_bone + E_dir + E_temp."""
@@ -1070,6 +1071,13 @@ def estimate_o1a1_position_mask_energy(
         if previous_anchor_position is not None and np.all(np.isfinite(previous_anchor_position))
         else None
     )
+    kalman_ref = (
+        np.asarray(kalman_position, dtype=float).reshape(3)
+        if kalman_position is not None and np.all(np.isfinite(kalman_position))
+        else None
+    )
+    seed_ref = prev if prev is not None else kalman_ref
+    seed_source = "temporal" if prev is not None else ("kalman" if kalman_ref is not None else "energy")
 
     candidates, candidate_source = cone_sphere_shell_candidates(
         anchor=anchor,
@@ -1078,7 +1086,7 @@ def estimate_o1a1_position_mask_energy(
         ray_dir=rd,
         half_angle=alpha_max,
         n_cone_dirs=O1A1_MASK_SPHERE_SAMPLES,
-        previous_position=prev,
+        previous_position=seed_ref,
     )
     if len(candidates) == 0:
         # Si por ruido no hay cruce cono-shell, caer a la esfera completa mantiene
@@ -1228,16 +1236,25 @@ def estimate_o1a1_position_mask_energy(
     top_count = min(5, int(np.sum(finite)))
     if top_count > 0:
         finite_indices = np.flatnonzero(finite)
-        if prev is not None:
+        if seed_ref is not None:
             start_indices = finite_indices[:top_count]
         else:
             top_idx = np.argsort(total[finite])[:top_count]
             start_indices = finite_indices[top_idx]
         refined_points = []
+        lm_attempts = 0
+        lm_successes = 0
+        lm_initial_costs = []
+        lm_final_costs = []
+        lm_methods = []
         for idx in start_indices:
             try:
                 residual0 = residual_vector(candidates[idx])
                 use_lm = residual0.size >= 3
+                method = "lm" if use_lm else "trf"
+                lm_attempts += 1
+                lm_initial_costs.append(float(total[idx]))
+                lm_methods.append(method)
                 if use_lm:
                     result = least_squares(
                         residual_vector,
@@ -1261,6 +1278,9 @@ def estimate_o1a1_position_mask_energy(
                     )
                 if result.success and np.all(np.isfinite(result.x)):
                     refined_points.append(result.x)
+                    final_total, _, _ = energy_for_points(result.x.reshape(1, 3))
+                    lm_final_costs.append(float(final_total[0]))
+                    lm_successes += 1
             except Exception:
                 pass
         if refined_points:
@@ -1268,10 +1288,18 @@ def estimate_o1a1_position_mask_energy(
             total, terms, valid_cov = energy_for_points(candidates)
             depths = (candidates - ro) @ rd
             total = np.where(depths >= 0.0, total, np.inf)
+    else:
+        lm_attempts = 0
+        lm_successes = 0
+        lm_initial_costs = []
+        lm_final_costs = []
+        lm_methods = []
 
     best_idx = int(np.nanargmin(total))
     estimated = np.asarray(candidates[best_idx], dtype=float)
     best_cost = float(total[best_idx])
+    best_terms = {name: float(values[best_idx]) for name, values in terms.items()}
+    best_valid_cov = bool(valid_cov[best_idx])
     best_vec = estimated - ro
     best_vec_norm = max(float(np.linalg.norm(best_vec)), 1e-9)
     best_alpha = float(np.arccos(np.clip(np.dot(best_vec, rd) / best_vec_norm, -1.0, 1.0)))
@@ -1281,10 +1309,24 @@ def estimate_o1a1_position_mask_energy(
         "iterations": 1,
         "reason": "energy_reformulated",
         "candidate_source": candidate_source,
+        "seed_source": seed_source,
         "n_candidates": int(len(candidates)),
+        "lm_attempts": int(lm_attempts),
+        "lm_successes": int(lm_successes),
+        "lm_methods": ",".join(sorted(set(lm_methods))) if lm_methods else "",
+        "lm_initial_best_cost": (
+            float(np.nanmin(lm_initial_costs)) if lm_initial_costs else np.nan
+        ),
+        "lm_final_best_cost": (
+            float(np.nanmin(lm_final_costs)) if lm_final_costs else np.nan
+        ),
+        "lm_improvement": (
+            float(np.nanmin(lm_initial_costs) - np.nanmin(lm_final_costs))
+            if lm_initial_costs and lm_final_costs else np.nan
+        ),
         "cost": best_cost,
-        "residuals": {name: float(values[best_idx]) for name, values in terms.items()},
-        "feasible": bool(np.isfinite(total[best_idx]) and best_cost <= O1A1_MAX_ACCEPTED_EP),
+        "residuals": best_terms,
+        "feasible": bool(np.isfinite(best_cost) and best_cost <= O1A1_MAX_ACCEPTED_EP),
         "mask_camera_index": int(mask_cam_idx),
         "mask_conf": float(mask_conf),
         "anchor_conf": float(anchor_conf),
@@ -1301,10 +1343,13 @@ def estimate_o1a1_position_mask_energy(
             float(np.dot(estimated - ro, rd) - np.dot(prev - ro, rd))
             if prev is not None else np.nan
         ),
-        "kalman_residual": np.nan,
-        "coverage_available": bool(valid_cov[best_idx]),
+        "kalman_residual": (
+            float(np.linalg.norm(estimated - kalman_ref))
+            if kalman_ref is not None else np.nan
+        ),
+        "coverage_available": best_valid_cov,
         "reproj_error_px": (
-            float(np.sqrt(terms["reproj"][best_idx] * (SIGMA_REPROJ_PX**2) / max(joint_conf, 1e-9)))
+            float(np.sqrt(best_terms["reproj"] * (SIGMA_REPROJ_PX**2) / max(joint_conf, 1e-9)))
             if obs_cam is not None and obs_uv is not None else np.nan
         ),
         "unreliable": bool(best_cost > O1A1_MAX_ACCEPTED_EP),
@@ -2321,6 +2366,7 @@ def infer_O1_A1(
             mask_infos=mask_infos,
             previous_position=previous_position,
             previous_anchor_position=state.o1a1_previous_anchor_position,
+            kalman_position=kalman_ref,
             cone_half_angle_rad=state.ray_cone_half_angle_rad,
         )
     else:
@@ -2408,6 +2454,7 @@ def infer_O1_A1_wrist_from_elbow_nearest_camera(
             mask_infos=mask_infos,
             previous_position=previous_position,
             previous_anchor_position=state.o1a1_previous_anchor_position,
+            kalman_position=kalman_ref,
             cone_half_angle_rad=state.ray_cone_half_angle_rad,
         )
     else:
@@ -2589,17 +2636,18 @@ def enforce_bone_lengths(
     n_iters: int = BONE_ENFORCE_ITERS,
 ) -> None:
     """
-    Corrige in-place las posiciones de los joints cuya longitud osea actual
-    esta fuera de la tolerancia relativa +/-tol respecto al valor antropometrico.
+    Corrige in-place solo huesos cuyos dos extremos vienen de O2.direct y cuya
+    longitud actual esta fuera de la tolerancia relativa +/-tol.
 
     Por cada hueso (ja, jb):
       1. Si la distancia actual cae en [L*(1-tol), L*(1+tol)], no se toca.
-      2. El joint con mayor obs_level se mantiene fijo.
-         Empate de obs_level -> gana el de mayor frames_stable.
-      3. El joint movil se proyecta sobre la esfera de radio L centrada en
+      2. Si alguno de los extremos no viene de triangulacion directa O2, no se
+         toca. Esto evita deformar soluciones O1.A1/O1.A2 calculadas por E(p).
+      3. Entre los dos O2, se mantiene fijo el joint con mayor frames_stable.
+      4. El joint movil se proyecta sobre la esfera de radio L centrada en
          el joint fijo (snap_to_bone_sphere), manteniendo la direccion relativa
          actual.
-      4. Se actualiza tambien la posicion interna del filtro Kalman del joint
+      5. Se actualiza tambien la posicion interna del filtro Kalman del joint
          movil (kf.x[:3]) para que el estado del filtro permanezca consistente.
 
     Se itera n_iters veces sobre todos los BONES para que las correcciones
@@ -2622,6 +2670,8 @@ def enforce_bone_lengths(
             if not (np.all(np.isfinite(sa.position))
                     and np.all(np.isfinite(sb.position))):
                 continue
+            if sa.strategy_key != "O2.direct" or sb.strategy_key != "O2.direct":
+                continue
 
             L = bone_lengths.get(name)
             if L is None or L < 1e-6:
@@ -2631,10 +2681,9 @@ def enforce_bone_lengths(
             if L * (1.0 - tol) <= dist <= L * (1.0 + tol):
                 continue   # dentro de tolerancia: no tocar
 
-            # Decidir que joint se mueve
-            # score = (obs_level, frames_stable) -- mayor score = joint fijo
-            score_a = (int(sa.obs_level), sa.frames_stable)
-            score_b = (int(sb.obs_level), sb.frames_stable)
+            # Decidir que joint O2 se mueve: mayor estabilidad queda fijo.
+            score_a = sa.frames_stable
+            score_b = sb.frames_stable
 
             if score_a >= score_b:
                 # b se mueve; a es el ancla fija
@@ -3822,7 +3871,7 @@ if __name__ == "__main__":
     right_grid = outer[0, 1].subgridspec(
         2,
         1,
-        height_ratios=[4.7, 1.18],
+        height_ratios=[3.9, 1.55],
         hspace=0.06,
     )
     ax3d = fig.add_subplot(right_grid[0, 0], projection="3d")
@@ -4462,12 +4511,37 @@ if __name__ == "__main__":
             f"ang_min={min(angle_values):.2f}deg"
             if angle_values else "ang_min=---"
         )
+        o1a1_console_parts = []
+        for jid in ACTIVE_JOINTS_SORTED:
+            s = tracker.states[jid]
+            if s.strategy_key != "O1.A1" and not s.o1a1_metrics:
+                continue
+            m = s.o1a1_metrics or {}
+            if not m:
+                continue
+            name = JOINT_NAMES.get(jid, f"J{jid}")[:7]
+            cost = float(m.get("cost", np.nan))
+            improvement = float(m.get("lm_improvement", np.nan))
+            reproj = float(m.get("reproj_error_px", np.nan))
+            status = "BAD" if bool(m.get("unreliable", False)) else "ok"
+            o1a1_console_parts.append(
+                f"{name}:{status} E={cost:.2f} "
+                f"LM={int(m.get('lm_successes', 0))}/{int(m.get('lm_attempts', 0))} "
+                f"d={improvement:.2f} rp={reproj:.1f}px "
+                f"seed={str(m.get('seed_source', '?'))[:4]}"
+            )
+            if len(o1a1_console_parts) >= 3:
+                break
+        o1a1_console_txt = (
+            " | O1A1 " + " ; ".join(o1a1_console_parts)
+            if o1a1_console_parts else ""
+        )
 
         print(
             f"Frame {frame_idx:05d} | cams={n_detected}/{n_cams} | "
             f"seg={n_masks}/{n_cams} | "
             f"O2={n_o2:02d} O1={n_o1:02d} O0={n_o0:02d} | "
-            f"{angle_txt} | {tracker.pose_ik_summary()}"
+            f"{angle_txt} | {tracker.pose_ik_summary()}{o1a1_console_txt}"
         )
 
         should_display = (
@@ -4668,6 +4742,38 @@ if __name__ == "__main__":
                 f"low={int(s.o1a2_low_confidence)} {s.o1a2_debug_reason}"
             )
 
+        o1a1_error_lines = []
+        for jid in ACTIVE_JOINTS_SORTED:
+            s = tracker.states[jid]
+            if s.strategy_key != "O1.A1" and not s.o1a1_metrics:
+                continue
+            m = s.o1a1_metrics or {}
+            if not m:
+                continue
+            residuals = m.get("residuals", {})
+            name = JOINT_NAMES.get(jid, f"J{jid}")[:8]
+            cost = float(m.get("cost", np.nan))
+            init_cost = float(m.get("lm_initial_best_cost", np.nan))
+            final_cost = float(m.get("lm_final_best_cost", np.nan))
+            improvement = float(m.get("lm_improvement", np.nan))
+            reproj = float(m.get("reproj_error_px", np.nan))
+            status = "BAD" if bool(m.get("unreliable", False)) else "ok "
+            o1a1_error_lines.append(
+                f"  {name:8s} {status} E={cost:5.2f} "
+                f"LM={int(m.get('lm_successes', 0))}/{int(m.get('lm_attempts', 0))} "
+                f"{init_cost:5.2f}->{final_cost:5.2f} d={improvement:5.2f} "
+                f"rp={reproj:4.1f}px seed={str(m.get('seed_source', '?'))[:4]}"
+            )
+            o1a1_error_lines.append(
+                f"    cov={float(residuals.get('cov', np.nan)):4.2f} "
+                f"rpr={float(residuals.get('reproj', np.nan)):4.2f} "
+                f"bone={float(residuals.get('bone', np.nan)):4.2f} "
+                f"dir={float(residuals.get('dir', np.nan)):4.2f} "
+                f"tmp={float(residuals.get('temp', np.nan)):4.2f}"
+            )
+            if len(o1a1_error_lines) >= 10:
+                break
+
         selected_lines = []
         sel_jid = selected_joint[0]
         if sel_jid is not None:
@@ -4693,12 +4799,14 @@ if __name__ == "__main__":
             f"Video frames: "
             f"{', '.join(f'cam{cid}={fr}' for cid, fr in zip(args.cam_ids, current_frame_numbers))}\n"
             f"Cams con persona: {n_detected}/{n_cams}\n\n"
+            f"O1.A1 ERROR / LM\n"
+            f"{chr(10).join(o1a1_error_lines[:8]) if o1a1_error_lines else '  sin O1.A1'}\n\n"
             f"OBSERVACION\n"
             f"  O2={n_o2:2d}  O1={n_o1:2d}  O0={n_o0:2d}\n\n"
             f"YOLO seg: {n_masks}/{n_cams}"
             f"{' on' if args.show_yolo_seg else ' off'}\n"
             f"Triang angle: {angle_txt}\n"
-            f"Bone enforce: {'on' if not args.no_bone_enforce else 'off'}\n\n"
+            f"Bone enforce O2: {'on' if not args.no_bone_enforce else 'off'}\n\n"
             f"Kalman: Qx{args.kalman_q_scale:g} Rx{args.kalman_r_scale:g} "
             f"blend={args.kalman_direct_blend:g}\n"
             f"Viz tilt ZED: {args.viz_camera_tilt_deg:+.1f} deg\n\n"
@@ -4717,7 +4825,7 @@ if __name__ == "__main__":
         txt += "  click 3D: reproyectar joint\n  n/space: siguiente\n  a: +10  d: +100\n  v: recentrar vista\n  r: reiniciar  q: salir"
 
         ax_txt.text(0.02, 0.98, txt, va="top", ha="left",
-                    fontsize=8.5, family="monospace",
+                    fontsize=7.6, family="monospace",
                     transform=ax_txt.transAxes)
 
         fig.canvas.draw_idle()
