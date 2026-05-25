@@ -65,6 +65,7 @@ from enum import IntEnum
 from itertools import combinations
 from pathlib import Path
 from typing import Optional
+from concurrent.futures import ThreadPoolExecutor
 from scipy.ndimage import distance_transform_edt
 from scipy.optimize import least_squares
 
@@ -137,14 +138,14 @@ SIGMA_COV: float = 0.10
 SIGMA_COV_ELBOW_WRIST: float = 0.15
 SIGMA_CONE_MIN_RAD: float = np.deg2rad(0.35)
 SIGMA_BONE_M: float = 0.05
-SIGMA_DIR: float = 0.05
-SIGMA_TEMP_M: float = 0.03
-SIGMA_REPROJ_PX: float = 5.0
+SIGMA_DIR: float = 0.02
+SIGMA_TEMP_M: float = 0.02
+SIGMA_REPROJ_PX: float = 8.0
 SIGMA_LAST_EP: float = 5.0
 O1A1_MAX_ACCEPTED_EP: float = 5.0
-O1A1_MASK_SEGMENT_SAMPLES: int = 2
-O1A1_MASK_SPHERE_SAMPLES: int = 500
-O1A1_LM_STARTS: int = 24
+O1A1_MASK_SEGMENT_SAMPLES: int = 3
+O1A1_MASK_SPHERE_SAMPLES: int = 100
+O1A1_LM_STARTS: int = 10
 O1A1_LM_MAX_NFEV: int = 45
 O1A1_CYLINDER_MIN_RADIUS_M: float = 0.06
 O1A1_CYLINDER_MIN_RADIUS_FRAC: float = 0.35
@@ -4119,6 +4120,10 @@ if __name__ == "__main__":
                         help="Corre YOLO cada N frames y reutiliza la ultima mascara entre medias")
     parser.add_argument("--yolo-seg-device", type=str, default=None,
                         help="Dispositivo YOLO opcional: 0, cpu, cuda, etc.")
+    parser.add_argument("--yolo-seg-half", action="store_true",
+                        help="Usa FP16 en YOLO-seg cuando corre en GPU")
+    parser.add_argument("--yolo-seg-workers", type=int, default=0,
+                        help="Hilos para postproceso de mascaras; 0 usa numero de camaras")
     parser.add_argument("--o1a1-mask-samples", type=int, default=O1A1_MASK_SPHERE_SAMPLES,
                         help="Candidatos por radio para energia O1.A1 con mascara")
     parser.add_argument("--o1a1-cov-samples", type=int, default=O1A1_MASK_SEGMENT_SAMPLES,
@@ -4153,6 +4158,7 @@ if __name__ == "__main__":
         raise ValueError("--cam-frame-offsets debe tener un valor por cada video en --cams.")
     args.yolo_seg_every = max(1, int(args.yolo_seg_every))
     args.yolo_seg_alpha = float(np.clip(args.yolo_seg_alpha, 0.0, 1.0))
+    args.yolo_seg_workers = max(0, int(args.yolo_seg_workers))
     if args.openpose_undistort_alpha is not None:
         args.openpose_undistort_alpha = float(np.clip(args.openpose_undistort_alpha, 0.0, 1.0))
     args.display_every = max(1, int(args.display_every))
@@ -4273,7 +4279,9 @@ if __name__ == "__main__":
         yolo_seg_model = YOLO(args.yolo_seg_model)
         print(
             f"    Modelo: {args.yolo_seg_model} | conf={args.yolo_seg_conf:g} "
-            f"| imgsz={args.yolo_seg_imgsz} | cada {args.yolo_seg_every} frame(s)"
+            f"| imgsz={args.yolo_seg_imgsz} | cada {args.yolo_seg_every} frame(s) "
+            f"| half={'on' if args.yolo_seg_half else 'off'} "
+            f"| post_workers={args.yolo_seg_workers or len(args.cams)}"
         )
         print(
             "    O1.A1 mask energy: "
@@ -4528,12 +4536,23 @@ if __name__ == "__main__":
         }
         if args.yolo_seg_device:
             predict_kwargs["device"] = args.yolo_seg_device
+        if args.yolo_seg_half:
+            predict_kwargs["half"] = True
 
         results = yolo_seg_model.predict(frames, **predict_kwargs)
-        return [
-            pick_person_yolo_mask(result, frame.shape, kp)
-            for result, frame, kp in zip(results, frames, keypoints_all)
-        ]
+        work_items = list(zip(results, frames, keypoints_all))
+        workers = args.yolo_seg_workers or len(work_items)
+        workers = max(1, min(int(workers), len(work_items)))
+        if workers == 1:
+            return [
+                pick_person_yolo_mask(result, frame.shape, kp)
+                for result, frame, kp in work_items
+            ]
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return list(pool.map(
+                lambda item: pick_person_yolo_mask(item[0], item[1].shape, item[2]),
+                work_items,
+            ))
 
     def draw_yolo_mask_overlay(img, mask, color=(255, 80, 0)):
         if isinstance(mask, dict):
