@@ -53,6 +53,7 @@ BONES = [
     # Cabeza
     (18,  0, "REar-Nose"),
     (17,  0, "LEar-Nose"),
+    # LEar-REar se deriva de LEar-Nose y REar-Nose, no se mide directo.
     (17, 18, "LEar-REar"),
 
     # Torso
@@ -81,6 +82,8 @@ BONES = [
     (14, 19, "LAnkle-LBigToe"),
     (14, 21, "LAnkle-LHeel"),
 ]
+
+DERIVED_BONES = {"LEar-REar"}
 
 # Pares simetricos: (nombre_R, nombre_L).
 # Solo se usan si se activa explicitamente --apply-bilateral-symmetry.
@@ -434,6 +437,169 @@ def compute_reprojection_error(point_3d, joint_id, keypoints_list, Ps, cam_objec
     return float(np.mean(errors)) if errors else np.inf
 
 
+class AnthropometricsViewer:
+    """Visualizacion Matplotlib opcional para depurar mediciones 2D/3D."""
+
+    def __init__(self, cam_ids):
+        import matplotlib.pyplot as plt
+
+        self.plt = plt
+        self.cam_ids = list(cam_ids)
+        self.closed = False
+        n_cams = max(1, len(self.cam_ids))
+        self.fig = plt.figure(figsize=(16, max(7.5, 3.3 * n_cams)))
+        grid = self.fig.add_gridspec(
+            nrows=n_cams,
+            ncols=2,
+            width_ratios=[1.0, 1.35],
+            wspace=0.08,
+            hspace=0.16,
+        )
+        self.video_axes = []
+        for row in range(n_cams):
+            ax = self.fig.add_subplot(grid[row, 0])
+            ax.axis("off")
+            self.video_axes.append(ax)
+        self.ax3d = self.fig.add_subplot(grid[:, 1], projection="3d")
+        self.fig.canvas.mpl_connect("close_event", self._on_close)
+        plt.ion()
+        plt.show(block=False)
+
+    def _on_close(self, _event):
+        self.closed = True
+
+    @staticmethod
+    def _draw_keypoints(frame, keypoints, conf_thresh):
+        img = frame.copy()
+        if keypoints is not None:
+            for jid in {j for ja, jb, _ in BONES for j in (ja, jb)}:
+                if jid < keypoints.shape[0] and keypoints[jid, 2] >= conf_thresh:
+                    u, v = int(keypoints[jid, 0]), int(keypoints[jid, 1])
+                    cv2.circle(img, (u, v), 4, (0, 255, 0), -1)
+                    cv2.putText(
+                        img,
+                        str(jid),
+                        (u + 5, v - 5),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.42,
+                        (0, 255, 0),
+                        1,
+                        cv2.LINE_AA,
+                    )
+            for ja, jb, _ in BONES:
+                if ja < keypoints.shape[0] and jb < keypoints.shape[0]:
+                    if keypoints[ja, 2] >= conf_thresh and keypoints[jb, 2] >= conf_thresh:
+                        cv2.line(
+                            img,
+                            (int(keypoints[ja, 0]), int(keypoints[ja, 1])),
+                            (int(keypoints[jb, 0]), int(keypoints[jb, 1])),
+                            (0, 180, 0),
+                            2,
+                        )
+        return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+
+    def update(
+        self,
+        frame_idx,
+        frames_raw,
+        keypoints_by_cam,
+        pose3d,
+        measured_bones,
+        conf_thresh,
+        frames_with_valid_bones,
+        total_measurements,
+        missing_bones,
+        pause_s,
+    ):
+        if self.closed or not self.plt.fignum_exists(self.fig.number):
+            self.closed = True
+            return
+
+        for ax, cam_id in zip(self.video_axes, self.cam_ids):
+            ax.clear()
+            ax.axis("off")
+            if cam_id not in frames_raw:
+                continue
+            img = self._draw_keypoints(
+                frames_raw[cam_id],
+                keypoints_by_cam.get(cam_id),
+                conf_thresh,
+            )
+            ax.imshow(img)
+            ax.set_title(f"Cam {cam_id} | frame {frame_idx}", fontsize=10)
+            ax.axis("off")
+
+        self.ax3d.clear()
+        valid = np.all(np.isfinite(pose3d), axis=1)
+        if np.any(valid):
+            self.ax3d.scatter(
+                pose3d[valid, 0],
+                pose3d[valid, 1],
+                pose3d[valid, 2],
+                color="#2ecc71",
+                marker="o",
+                s=35,
+                label="joints triangulados",
+            )
+            for jid in np.where(valid)[0]:
+                self.ax3d.text(
+                    pose3d[jid, 0],
+                    pose3d[jid, 1],
+                    pose3d[jid, 2],
+                    str(jid),
+                    fontsize=7,
+                    color="#111111",
+                )
+            pts = pose3d[valid]
+            center = np.nanmean(pts, axis=0)
+            radius = max(float(np.nanmax(np.ptp(pts, axis=0))) * 0.60, 0.60)
+            self.ax3d.set_xlim(center[0] - radius, center[0] + radius)
+            self.ax3d.set_ylim(center[1] - radius, center[1] + radius)
+            self.ax3d.set_zlim(center[2] - radius, center[2] + radius)
+            self.ax3d.set_box_aspect((1, 1, 1))
+
+        for ja, jb, name, length, err in measured_bones:
+            if not (valid[ja] and valid[jb]):
+                continue
+            color = "#3498db" if err <= 5.0 else "#e67e22"
+            self.ax3d.plot(
+                [pose3d[ja, 0], pose3d[jb, 0]],
+                [pose3d[ja, 1], pose3d[jb, 1]],
+                [pose3d[ja, 2], pose3d[jb, 2]],
+                color=color,
+                linewidth=2.2,
+                alpha=0.9,
+            )
+            mid = 0.5 * (pose3d[ja] + pose3d[jb])
+            self.ax3d.text(
+                mid[0],
+                mid[1],
+                mid[2],
+                f"{name} {length*100:.1f}cm",
+                fontsize=7,
+                color=color,
+            )
+
+        self.ax3d.set_xlabel("X (m)")
+        self.ax3d.set_ylabel("Y (m)")
+        self.ax3d.set_zlabel("Z (m)")
+        missing_preview = ", ".join(missing_bones[:4])
+        if len(missing_bones) > 4:
+            missing_preview += ", ..."
+        if not missing_preview:
+            missing_preview = "ninguno"
+        self.ax3d.set_title(
+            f"Anthropometrics DLT | frame {frame_idx} | "
+            f"huesos={len(measured_bones)} | valid={frames_with_valid_bones} | "
+            f"med={total_measurements} | faltan={len(missing_bones)}: {missing_preview}"
+        )
+        if measured_bones:
+            self.ax3d.legend(loc="upper right", fontsize=8)
+
+        self.fig.canvas.draw_idle()
+        self.plt.pause(max(float(pause_s), 0.001))
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # Pipeline de calibracion antropometrica
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -441,6 +607,7 @@ def calibrate_anthropometrics(
     rig,
     video_paths,
     openpose_folder,
+    cam_frame_offsets = None,
     conf_thresh      = 0.85,
     min_cameras      = 2,
     max_reproj_error = 5.0,
@@ -448,6 +615,10 @@ def calibrate_anthropometrics(
     max_valid_frames = 100,
     start_frame      = 0,
     apply_bilateral_symmetry = False,
+    require_all_bones = False,
+    show = False,
+    show_every = 1,
+    show_pause = 0.001,
 ):
     """
     Procesa videos sincronizados para extraer longitudes oseas.
@@ -463,6 +634,7 @@ def calibrate_anthropometrics(
         rig              : CameraRig con camaras calibradas
         video_paths      : {cam_id: ruta_video}
         openpose_folder  : ruta a la carpeta models de OpenPose
+        cam_frame_offsets: {cam_id: offset_frames}; lee frame_idx + offset
         conf_thresh      : umbral de confianza OpenPose
         min_cameras      : minimo de camaras con confianza suficiente para triangular
         max_reproj_error : error de reproyeccion maximo permitido (pixels)
@@ -470,6 +642,11 @@ def calibrate_anthropometrics(
         max_valid_frames : detener al acumular N frames con al menos 1 hueso valido
         start_frame      : frame inicial 0-based en todos los videos
         apply_bilateral_symmetry: si True, promedia/copia pares R-L
+        require_all_bones: si True, no detener por max_valid_frames hasta medir
+                           al menos una muestra de cada hueso en BONES
+        show             : si True, muestra frames 2D y triangulacion 3D
+        show_every       : redibuja cada N frames procesados
+        show_pause       : pausa Matplotlib por redibujo, en segundos
 
     Returns:
         SkeletonModel calibrado
@@ -479,6 +656,8 @@ def calibrate_anthropometrics(
         raise ValueError("start_frame debe ser >= 0")
 
     cam_ids_ordered = sorted(video_paths.keys())
+    cam_frame_offsets = cam_frame_offsets or {}
+    offsets = {cam_id: int(cam_frame_offsets.get(cam_id, 0)) for cam_id in cam_ids_ordered}
     cam_objects     = [rig[c] for c in cam_ids_ordered]
     Ps              = [np.asarray(rig[c].P, dtype=np.float64) for c in cam_ids_ordered]
 
@@ -488,30 +667,42 @@ def calibrate_anthropometrics(
         if not cap.isOpened():
             raise RuntimeError(f"No se pudo abrir el video de camara {cam_id}")
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        if total_frames > 0 and start_frame >= total_frames:
+        offset = offsets.get(cam_id, 0)
+        first_read_frame = start_frame + offset
+        if first_read_frame < 0:
             raise ValueError(
-                f"start_frame={start_frame} esta fuera del video de camara {cam_id} "
-                f"({total_frames} frames)."
+                f"start_frame={start_frame} + offset={offset} da frame negativo "
+                f"para camara {cam_id}."
             )
-        if start_frame > 0:
-            ok_seek = cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+        if total_frames > 0 and first_read_frame >= total_frames:
+            raise ValueError(
+                f"start_frame={start_frame} + offset={offset} esta fuera del video "
+                f"de camara {cam_id} ({total_frames} frames)."
+            )
+        if first_read_frame > 0:
+            ok_seek = cap.set(cv2.CAP_PROP_POS_FRAMES, first_read_frame)
             actual = int(cap.get(cv2.CAP_PROP_POS_FRAMES))
             if not ok_seek:
                 print(
-                    f"Advertencia: no pude posicionar cam {cam_id} en frame {start_frame}; "
+                    f"Advertencia: no pude posicionar cam {cam_id} en frame {first_read_frame}; "
                     f"OpenCV reporta {actual}."
                 )
+        if offset:
+            print(f"  cam {cam_id}: offset {offset:+d} frames")
 
     print("Iniciando OpenPose...")
     wrapper = build_openpose_wrapper(openpose_folder)
 
     bone_samples = defaultdict(list)   # name -> [longitudes]
     bone_errors  = defaultdict(list)   # name -> [errores reproyeccion]
+    required_bone_names = {name for _, _, name in BONES if name not in DERIVED_BONES}
 
     frames_with_valid_bones = 0
     frame_idx = start_frame
     frames_processed = 0
     last_frame_idx = start_frame - 1
+    viewer = AnthropometricsViewer(cam_ids_ordered) if show else None
+    show_every = max(1, int(show_every))
 
     print("Procesando frames...")
     print(f"  conf_thresh={conf_thresh} | max_reproj_error={max_reproj_error} px | "
@@ -525,6 +716,8 @@ def calibrate_anthropometrics(
         # Leer frame sincronizado de cada camara
         frames_raw = {}
         for cam_id in cam_ids_ordered:
+            read_idx = int(current_frame_idx + offsets.get(cam_id, 0))
+            caps[cam_id].set(cv2.CAP_PROP_POS_FRAMES, read_idx)
             ok, frame = caps[cam_id].read()
             if not ok:
                 frames_raw = {}
@@ -543,9 +736,11 @@ def calibrate_anthropometrics(
         Ps_active        = []   # matrices P correspondientes
         cams_active      = []   # objetos camara correspondientes
         cam_ids_active   = []   # ids de camara para log
+        keypoints_by_cam = {}
 
         for i, cam_id in enumerate(cam_ids_ordered):
             kp = detect_pose(wrapper, frames_raw[cam_id])
+            keypoints_by_cam[cam_id] = kp
             if kp is not None:
                 kp_list_active.append(kp)
                 Ps_active.append(Ps[i])
@@ -553,12 +748,31 @@ def calibrate_anthropometrics(
                 cam_ids_active.append(cam_id)
 
         if len(kp_list_active) < min_cameras:
+            if viewer is not None and frames_processed % show_every == 0:
+                viewer.update(
+                    current_frame_idx,
+                    frames_raw,
+                    keypoints_by_cam,
+                    np.full((NUM_JOINTS, 3), np.nan),
+                    [],
+                    conf_thresh,
+                    frames_with_valid_bones,
+                    sum(len(v) for v in bone_samples.values()),
+                    sorted(required_bone_names - set(bone_samples.keys())),
+                    show_pause,
+                )
+                if viewer.closed:
+                    break
             continue
 
         # Procesar cada hueso
         frame_bone_count = 0
+        pose3d_frame = np.full((NUM_JOINTS, 3), np.nan)
+        measured_bones = []
 
         for ja, jb, name in BONES:
+            if name in DERIVED_BONES:
+                continue
             # Triangular extremo A
             X_a, n_a = triangulate_joint_hs_dlt(
                 ja, kp_list_active, Ps_active, cams_active, conf_thresh
@@ -598,21 +812,56 @@ def calibrate_anthropometrics(
             bone_samples[name].append(length)
             bone_errors[name].append(avg_err)
             frame_bone_count += 1
+            pose3d_frame[ja] = X_a
+            pose3d_frame[jb] = X_b
+            measured_bones.append((ja, jb, name, length, avg_err))
 
         if frame_bone_count > 0:
             frames_with_valid_bones += 1
 
         total = sum(len(v) for v in bone_samples.values())
+        missing_bones = sorted(required_bone_names - set(bone_samples.keys()))
+        if require_all_bones:
+            missing_names = ", ".join(missing_bones[:3])
+            if len(missing_bones) > 3:
+                missing_names += ", ..."
+            missing_txt = f" | faltan {len(missing_bones):2d}: {missing_names or 'ninguno'}"
+        else:
+            missing_txt = ""
         print(
             f"  Frame {current_frame_idx:4d} | huesos: {frame_bone_count:2d} | "
             f"frames validos: {frames_with_valid_bones:3d} | "
-            f"mediciones: {total:4d}",
+            f"mediciones: {total:4d}{missing_txt}",
             end="\r", flush=True
         )
 
+        if viewer is not None and frames_processed % show_every == 0:
+            viewer.update(
+                current_frame_idx,
+                frames_raw,
+                keypoints_by_cam,
+                pose3d_frame,
+                measured_bones,
+                conf_thresh,
+                frames_with_valid_bones,
+                total,
+                missing_bones,
+                show_pause,
+            )
+            if viewer.closed:
+                print("\n\nVisualizacion cerrada por el usuario.")
+                break
+
         if frames_with_valid_bones >= max_valid_frames:
-            print(f"\n\nAlcanzado limite de {max_valid_frames} frames validos.")
-            break
+            if not require_all_bones:
+                print(f"\n\nAlcanzado limite de {max_valid_frames} frames validos.")
+                break
+            if not missing_bones:
+                print(
+                    f"\n\nAlcanzado limite de {max_valid_frames} frames validos "
+                    "y los 19 huesos tienen al menos una muestra."
+                )
+                break
 
     for cap in caps.values():
         cap.release()
@@ -630,11 +879,41 @@ def calibrate_anthropometrics(
     if frames_processed > 0:
         print(f"Rango procesado: frame {start_frame} a {last_frame_idx} (0-based)")
     print(f"Frames con al menos 1 hueso valido: {frames_with_valid_bones}")
+    missing_bones = sorted(required_bone_names - set(bone_samples.keys()))
+    if missing_bones:
+        msg = "Huesos sin ninguna medicion valida: " + ", ".join(missing_bones)
+        if require_all_bones:
+            raise RuntimeError(
+                msg
+                + "\nSe pidio --require-all-bones, pero se acabaron los videos "
+                "antes de medir los 19 huesos."
+            )
+        print("Advertencia:", msg)
 
     # Consolidar con mediana
     bone_lengths = {name: float(np.median(vals)) for name, vals in bone_samples.items()}
     bone_conf    = {name: len(vals) / frames_with_valid_bones for name, vals in bone_samples.items()}
     bone_reproj  = {name: float(np.mean(errs)) for name, errs in bone_errors.items()}
+
+    if "LEar-REar" not in bone_lengths:
+        left_nose = bone_lengths.get("LEar-Nose")
+        right_nose = bone_lengths.get("REar-Nose")
+        if left_nose is not None and right_nose is not None:
+            # Aproximacion conservadora: la distancia oreja-oreja se deriva de
+            # las dos ramas nariz-oreja y no de una triangulacion directa ruidosa.
+            bone_lengths["LEar-REar"] = float(left_nose + right_nose)
+            bone_conf["LEar-REar"] = min(
+                float(bone_conf.get("LEar-Nose", 0.0)),
+                float(bone_conf.get("REar-Nose", 0.0)),
+            )
+            bone_reproj["LEar-REar"] = float(np.mean([
+                bone_reproj.get("LEar-Nose", np.nan),
+                bone_reproj.get("REar-Nose", np.nan),
+            ]))
+            print(
+                "\nLEar-REar derivado de LEar-Nose + REar-Nose: "
+                f"{bone_lengths['LEar-REar']:.4f} m"
+            )
 
     # Por defecto se conservan medidas laterales independientes. La simetria
     # bilateral puede activarse para comparar o para datasets con mediciones
@@ -696,14 +975,28 @@ def main():
     )
     parser.add_argument("--calib", type=Path, default=script_dir / "calibration.json")
     parser.add_argument("--videos", type=Path, default=script_dir / "videos",
-                        help="Directorio con videos sincronizados")
+                        help="Directorio con videos sincronizados; se usa si no pasas --cams")
+    parser.add_argument("--cams", type=Path, nargs="+", default=None,
+                        help="Videos especificos a usar, en el mismo orden que --cam-ids")
+    parser.add_argument("--cam-ids", type=int, nargs="+", default=None,
+                        help="IDs de camara correspondientes a --cams")
+    parser.add_argument("--cam-frame-offsets", type=int, nargs="+", default=None,
+                        help="Offset por video, en frames: lee cam_i en frame_idx + offset_i")
     parser.add_argument("--output", type=Path, default=script_dir / "anthropometrics.json")
     parser.add_argument("--openpose", type=Path, default=Path(r"C:\openpose\models"))
     parser.add_argument("--max-frames", type=int, default=150,
                         help="Maximo de frames validos a acumular")
+    parser.add_argument("--require-all-bones", action="store_true",
+                        help="No detenerse por --max-frames hasta medir los 19 huesos; falla si el video termina antes")
+    parser.add_argument("--show", action="store_true",
+                        help="Muestra frames con OpenPose y triangulacion 3D durante la calibracion")
+    parser.add_argument("--show-every", type=int, default=1,
+                        help="Redibuja la visualizacion cada N frames procesados")
+    parser.add_argument("--show-pause", type=float, default=0.001,
+                        help="Pausa Matplotlib por redibujo, en segundos")
     parser.add_argument("--start-frame", type=int, default=0,
                         help="Frame inicial 0-based para comenzar el analisis en todos los videos")
-    parser.add_argument("--conf-thresh", type=float, default=0.85,
+    parser.add_argument("--conf-thresh", type=float, default=0.80,
                         help="Umbral de confianza OpenPose")
     parser.add_argument("--max-reproj-error", type=float, default=5.0,
                         help="Error de reproyeccion maximo en pixels")
@@ -716,34 +1009,62 @@ def main():
     rig = CameraRig.load_json(args.calib)
     print(f"Calibracion: {len(rig)} camaras — IDs: {rig.ids}")
 
-    video_dir = args.videos
-    if not video_dir.exists():
-        raise FileNotFoundError(f"No existe el directorio de videos: {video_dir}")
-
     video_paths = {}
-    for cam_id in rig.ids:
-        # Los videos usan numeracion 1-based (cam1, cam2, ...)
-        # mientras que los IDs del JSON son 0-based (0, 1, 2, ...)
-        n1 = cam_id + 1   # numero en el nombre del archivo
-        patterns = [
-            f"*_cam{n1}.mp4",    # TC_S1_walking1_cam1.mp4  <-- formato actual
-            f"*_cam{n1}.MP4",
-            f"*cam{n1}.mp4",
-            f"cam{n1}.mp4",
-            f"*_cam{cam_id}.mp4",  # fallback: mismo numero que el ID
-            f"cam{cam_id}.mp4",
-        ]
-        found = None
-        for pat in patterns:
-            candidates = sorted(video_dir.glob(pat))
-            if candidates:
-                found = candidates[0]
-                break
-        if found is not None:
-            video_paths[cam_id] = str(found)
-            print(f"  cam {cam_id} -> {found.name}")
-        else:
-            print(f"  cam {cam_id} -> NO encontrado")
+    if args.cams is not None:
+        if args.cam_ids is None:
+            raise ValueError("Si usas --cams tambien debes pasar --cam-ids.")
+        if len(args.cams) != len(args.cam_ids):
+            raise ValueError("--cams y --cam-ids deben tener el mismo numero de elementos.")
+        for cam_id, path in zip(args.cam_ids, args.cams):
+            if cam_id not in rig.ids:
+                raise ValueError(f"Camara {cam_id} no existe en calibration.json. Disponibles: {rig.ids}")
+            if not path.exists():
+                raise FileNotFoundError(f"No existe el video para cam {cam_id}: {path}")
+            video_paths[int(cam_id)] = str(path)
+            print(f"  cam {cam_id} -> {path.name}")
+    else:
+        video_dir = args.videos
+        if not video_dir.exists():
+            raise FileNotFoundError(f"No existe el directorio de videos: {video_dir}")
+
+        for cam_id in rig.ids:
+            # Los videos usan numeracion 1-based (cam1, cam2, ...)
+            # mientras que los IDs del JSON son 0-based (0, 1, 2, ...)
+            n1 = cam_id + 1   # numero en el nombre del archivo
+            patterns = [
+                f"*_cam{n1}.mp4",    # TC_S1_walking1_cam1.mp4  <-- formato actual
+                f"*_cam{n1}.MP4",
+                f"*cam{n1}.mp4",
+                f"cam{n1}.mp4",
+                f"*_cam{cam_id}.mp4",  # fallback: mismo numero que el ID
+                f"cam{cam_id}.mp4",
+            ]
+            found = None
+            for pat in patterns:
+                candidates = sorted(video_dir.glob(pat))
+                if candidates:
+                    found = candidates[0]
+                    break
+            if found is not None:
+                video_paths[cam_id] = str(found)
+                print(f"  cam {cam_id} -> {found.name}")
+            else:
+                print(f"  cam {cam_id} -> NO encontrado")
+
+    if args.cam_frame_offsets is None:
+        cam_frame_offsets = {cam_id: 0 for cam_id in sorted(video_paths)}
+    else:
+        if len(args.cam_frame_offsets) != len(video_paths):
+            raise ValueError("--cam-frame-offsets debe tener un valor por cada video usado.")
+        ordered_ids = list(args.cam_ids) if args.cams is not None else sorted(video_paths)
+        cam_frame_offsets = {
+            int(cam_id): int(offset)
+            for cam_id, offset in zip(ordered_ids, args.cam_frame_offsets)
+        }
+    if any(cam_frame_offsets.values()):
+        print("Offsets:")
+        for cam_id in sorted(cam_frame_offsets):
+            print(f"  cam {cam_id}: {cam_frame_offsets[cam_id]:+d}")
 
     if len(video_paths) < 2:
         raise RuntimeError(
@@ -755,12 +1076,17 @@ def main():
         rig              = rig,
         video_paths      = video_paths,
         openpose_folder  = str(args.openpose),
+        cam_frame_offsets = cam_frame_offsets,
         conf_thresh      = args.conf_thresh,
         max_reproj_error = args.max_reproj_error,
         max_bone_length  = args.max_bone_length,
         max_valid_frames = args.max_frames,
         start_frame      = args.start_frame,
         apply_bilateral_symmetry = args.apply_bilateral_symmetry,
+        require_all_bones = args.require_all_bones,
+        show             = args.show,
+        show_every       = args.show_every,
+        show_pause       = args.show_pause,
     )
 
     model.save_json(args.output)

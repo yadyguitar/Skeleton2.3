@@ -59,6 +59,7 @@ from __future__ import annotations
 
 import json
 import argparse
+import cv2
 import numpy as np
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -69,6 +70,7 @@ from concurrent.futures import ThreadPoolExecutor
 from scipy.ndimage import distance_transform_edt
 from scipy.optimize import least_squares
 
+from C00_calibration import as_opencv_distortion
 from C01_anthropometrics import (
     BONES,
     NUM_JOINTS,
@@ -135,7 +137,7 @@ O1A1_ALPHA_ACC: float = 0.35
 
 # Energia O1.A1 con mascara/reproyeccion. Cada sigma normaliza unidades distintas.
 SIGMA_COV: float = 0.10
-SIGMA_COV_ELBOW_WRIST: float = 0.15
+SIGMA_COV_ELBOW_WRIST: float = 0.05
 SIGMA_CONE_MIN_RAD: float = np.deg2rad(0.35)
 SIGMA_BONE_M: float = 0.05
 SIGMA_DIR: float = 0.02
@@ -192,8 +194,8 @@ ACTIVE_JOINTS_SORTED: list[int] = sorted(ACTIVE_JOINTS)
 ANCHOR_RULES: dict[int, dict] = {
     # Cabeza
     0:  {"anchors": [17, 18],       "pairs": [(17, 18)]},   # Nose
-    17: {"anchors": [0],        "pairs": []},    # REar
-    18: {"anchors": [0],        "pairs": []},    # LEar
+    17: {"anchors": [0,18],        "pairs": [(0, 18)]},    # REar
+    18: {"anchors": [0,17],        "pairs": [(0, 17)]},    # LEar
 
     # Hombros
     2:  {"anchors": [5, 3],     "pairs": [(5, 3)]},     # RShoulder
@@ -206,7 +208,7 @@ ANCHOR_RULES: dict[int, dict] = {
     7:  {"anchors": [6],         "pairs": []},           # LWrist
 
     # Caderas
-    9:  {"anchors": [ 12,10],    "pairs": [(12,19)]},   # RHip
+    9:  {"anchors": [ 12,10],    "pairs": [(12,10)]},   # RHip
     12: {"anchors": [ 9,13],     "pairs": [(9, 13)]},    # LHip
 
     # Rodillas
@@ -410,7 +412,7 @@ class PoseIKConfig:
     direction_sigma_m: float = 0.035
     foot_yaw_sigma_deg: float = 5.0
     foot_max_yaw_deg: float = 50.0
-    torso_sigma_deg: float = 8.0
+    torso_sigma_deg: float = 5.0
     robust_loss: str = "soft_l1"
 
 
@@ -1007,6 +1009,54 @@ def project_point_safe(cam, point_3d: np.ndarray) -> tuple[np.ndarray, bool]:
     except Exception:
         return np.full(2, np.nan), False
     return uv, bool(np.all(np.isfinite(uv)))
+
+
+class UndistortedCameraView:
+    """
+    Vista pinhole de una camara calibrada para trabajar sobre frames undistorted.
+
+    Mantiene las extrinsecas originales, usa new_K como intrinseca y distorsion
+    cero. Asi OpenPose/YOLO, triangulacion, rayos, reproyeccion y visualizacion
+    viven en el mismo sistema de pixels undistorsionados.
+    """
+
+    def __init__(self, raw_cam, new_K: np.ndarray):
+        self.raw_cam = raw_cam
+        self.camera_id = getattr(raw_cam, "camera_id", None)
+        self.name = f"{getattr(raw_cam, 'name', 'cam')}_undistorted"
+        self.K = np.asarray(new_K, dtype=np.float64).reshape(3, 3)
+        self.dist = np.zeros(5, dtype=np.float64)
+        self.R = np.asarray(raw_cam.R, dtype=np.float64).reshape(3, 3)
+        self.t = np.asarray(raw_cam.t, dtype=np.float64).reshape(3, 1)
+        Rt = np.hstack([self.R, self.t])
+        self.P = self.K @ Rt
+        self.center = np.asarray(raw_cam.center, dtype=np.float64).reshape(3)
+        self.roi = getattr(raw_cam, "roi", None)
+        self.calibration_rms_px = getattr(raw_cam, "calibration_rms_px", None)
+        self.reprojection_error_px = getattr(raw_cam, "reprojection_error_px", None)
+        self.extrinsics_rms_px = getattr(raw_cam, "extrinsics_rms_px", None)
+
+    def undistort_point(self, uv: np.ndarray) -> np.ndarray:
+        return np.asarray(uv, dtype=np.float64).reshape(2)
+
+    def project(self, point_3d: np.ndarray) -> np.ndarray:
+        p_cam = self.R @ np.asarray(point_3d, dtype=np.float64).reshape(3, 1) + self.t
+        z = float(p_cam[2, 0])
+        if abs(z) < 1e-12:
+            return np.full(2, np.nan, dtype=np.float64)
+        x = float(p_cam[0, 0] / z)
+        y = float(p_cam[1, 0] / z)
+        uvw = self.K @ np.array([x, y, 1.0], dtype=np.float64)
+        return uvw[:2].astype(np.float64)
+
+    def unproject_ray(self, uv: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        u, v = np.asarray(uv, dtype=np.float64).reshape(2)
+        x = (u - self.K[0, 2]) / self.K[0, 0]
+        y = (v - self.K[1, 2]) / self.K[1, 1]
+        d_cam = np.array([x, y, 1.0], dtype=np.float64)
+        d_world = self.R.T @ d_cam
+        d_world /= max(float(np.linalg.norm(d_world)), 1e-12)
+        return self.center.copy(), d_world
 
 
 def remap_keypoints_with_inverse_maps(
@@ -3549,11 +3599,19 @@ class AngleKalman1D:
 class OneEuroFilter1D:
     """Suavizador One Euro para limpiar jitter con poca latencia."""
 
-    def __init__(self, dt: float, min_cutoff: float, beta: float, d_cutoff: float = 1.0):
+    def __init__(
+        self,
+        dt: float,
+        min_cutoff: float,
+        beta: float,
+        d_cutoff: float = 1.0,
+        wrap_angle: bool = True,
+    ):
         self.dt = float(max(dt, 1e-6))
         self.min_cutoff = float(max(min_cutoff, 1e-6))
         self.beta = float(max(beta, 0.0))
         self.d_cutoff = float(max(d_cutoff, 1e-6))
+        self.wrap_angle = bool(wrap_angle)
         self.x_prev: Optional[float] = None
         self.dx_prev: float = 0.0
 
@@ -3567,7 +3625,8 @@ class OneEuroFilter1D:
             self.x_prev = x
             self.dx_prev = 0.0
             return x
-        x = _unwrap_near(x, self.x_prev)
+        if self.wrap_angle:
+            x = _unwrap_near(x, self.x_prev)
         dx = (x - self.x_prev) / self.dt
         a_d = self._alpha(self.d_cutoff)
         dx_hat = a_d * dx + (1.0 - a_d) * self.dx_prev
@@ -3579,10 +3638,10 @@ class OneEuroFilter1D:
         return float(x_hat)
 
 
-class AngleFKPredictor:
+class OneEuroFKPredictor:
     """
-    Predice posiciones desde angulos de huesos:
-    angulos crudos -> Kalman angular -> One Euro -> FK.
+    Predice posiciones desde O2 confiables:
+    O2 -> direcciones crudas -> One Euro en angulos -> FK.
     """
 
     def __init__(self, parents: dict, bone_lengths: dict, fps: float):
@@ -3590,12 +3649,24 @@ class AngleFKPredictor:
         self.bone_lengths = dict(bone_lengths or {})
         self.dt = 1.0 / max(float(fps), 1e-6)
         self.filters: dict[int, dict[str, object]] = {}
+        self.root_filters: dict[int, list[OneEuroFilter1D]] = {}
+        self.root_offset_filters: dict[int, list[OneEuroFilter1D]] = {}
+        self.torso_filter: list[OneEuroFilter1D] = [
+            OneEuroFilter1D(
+                self.dt,
+                ANGLE_FK_ONE_EURO_MIN_CUTOFF,
+                ANGLE_FK_ONE_EURO_BETA,
+                wrap_angle=False,
+            )
+            for _ in range(3)
+        ]
+        self.torso_joint_ids: tuple[int, ...] = (2, 5, 9, 12)
+        self.last_virtual_torso = np.full(3, np.nan)
+        self.last_prediction = np.full((NUM_JOINTS, 3), np.nan)
 
     def _joint_filter(self, jid: int) -> dict[str, object]:
         if jid not in self.filters:
             self.filters[jid] = {
-                "yaw_k": AngleKalman1D(self.dt),
-                "pitch_k": AngleKalman1D(self.dt),
                 "yaw_e": OneEuroFilter1D(
                     self.dt,
                     ANGLE_FK_ONE_EURO_MIN_CUTOFF,
@@ -3606,53 +3677,143 @@ class AngleFKPredictor:
                     ANGLE_FK_ONE_EURO_MIN_CUTOFF,
                     ANGLE_FK_ONE_EURO_BETA,
                 ),
+                "initialized": False,
             }
         return self.filters[jid]
 
-    def predict(self, kalman_pose: np.ndarray) -> np.ndarray:
-        out = np.asarray(kalman_pose, dtype=float).copy()
-        if out.shape != (NUM_JOINTS, 3):
-            out = np.full((NUM_JOINTS, 3), np.nan)
+    def _root_filter(self, jid: int) -> list[OneEuroFilter1D]:
+        if jid not in self.root_filters:
+            self.root_filters[jid] = [
+                OneEuroFilter1D(
+                    self.dt,
+                    ANGLE_FK_ONE_EURO_MIN_CUTOFF,
+                    ANGLE_FK_ONE_EURO_BETA,
+                    wrap_angle=False,
+                )
+                for _ in range(3)
+            ]
+        return self.root_filters[jid]
 
-        for jid in ACTIVE_JOINTS_SORTED:
-            parent = self.parents.get(jid)
-            L = self.bone_lengths.get(jid)
-            if parent is None or parent not in range(NUM_JOINTS) or L is None or L <= 0.0:
-                continue
-            if not np.all(np.isfinite(out[parent])):
-                continue
-            filt = self.filters.get(jid)
-            if filt is None:
-                continue
-            yaw_k = filt["yaw_k"]
-            pitch_k = filt["pitch_k"]
-            if not (yaw_k.initialized and pitch_k.initialized):
-                continue
-            yaw = filt["yaw_e"].filter(yaw_k.predict())
-            pitch = filt["pitch_e"].filter(pitch_k.predict())
-            out[jid] = out[parent] + float(L) * _yaw_pitch_to_direction(yaw, pitch)
-        return out
+    def _root_offset_filter(self, jid: int) -> list[OneEuroFilter1D]:
+        if jid not in self.root_offset_filters:
+            self.root_offset_filters[jid] = [
+                OneEuroFilter1D(
+                    self.dt,
+                    ANGLE_FK_ONE_EURO_MIN_CUTOFF,
+                    ANGLE_FK_ONE_EURO_BETA,
+                    wrap_angle=False,
+                )
+                for _ in range(3)
+            ]
+        return self.root_offset_filters[jid]
 
-    def update(self, pose: np.ndarray) -> None:
-        pose = np.asarray(pose, dtype=float)
-        if pose.shape != (NUM_JOINTS, 3):
+    def _update_virtual_torso(self, o2_pose: np.ndarray, o2_mask: np.ndarray) -> Optional[np.ndarray]:
+        pts = [
+            o2_pose[jid]
+            for jid in self.torso_joint_ids
+            if jid < len(o2_mask) and o2_mask[jid] and np.all(np.isfinite(o2_pose[jid]))
+        ]
+        if not pts:
+            return (
+                self.last_virtual_torso.copy()
+                if np.all(np.isfinite(self.last_virtual_torso))
+                else None
+            )
+        raw_torso = np.mean(np.vstack(pts), axis=0)
+        torso = np.array(
+            [self.torso_filter[axis].filter(float(raw_torso[axis])) for axis in range(3)],
+            dtype=float,
+        )
+        self.last_virtual_torso = torso.copy()
+        return torso
+
+    def update_from_o2(self, o2_pose: np.ndarray, o2_mask: np.ndarray) -> None:
+        """Actualiza raices y direcciones crudas usando solo joints O2 confiables."""
+        o2_pose = np.asarray(o2_pose, dtype=float)
+        o2_mask = np.asarray(o2_mask, dtype=bool)
+        if o2_pose.shape != (NUM_JOINTS, 3) or o2_mask.shape[0] < NUM_JOINTS:
             return
+        torso = self._update_virtual_torso(o2_pose, o2_mask)
         for jid in ACTIVE_JOINTS_SORTED:
             parent = self.parents.get(jid)
-            L = self.bone_lengths.get(jid)
-            if parent is None or parent not in range(NUM_JOINTS) or L is None or L <= 0.0:
+            if parent is None:
+                if o2_mask[jid] and np.all(np.isfinite(o2_pose[jid])):
+                    root_filters = self._root_filter(jid)
+                    for axis in range(3):
+                        root_filters[axis].filter(float(o2_pose[jid, axis]))
+                    if torso is not None and np.all(np.isfinite(torso)):
+                        offset = o2_pose[jid] - torso
+                        offset_filters = self._root_offset_filter(jid)
+                        for axis in range(3):
+                            offset_filters[axis].filter(float(offset[axis]))
                 continue
-            if not (np.all(np.isfinite(pose[jid])) and np.all(np.isfinite(pose[parent]))):
+            if not (0 <= int(parent) < NUM_JOINTS):
                 continue
-            vec = pose[jid] - pose[parent]
+            if not (o2_mask[jid] and o2_mask[parent]):
+                continue
+            if not (np.all(np.isfinite(o2_pose[jid])) and np.all(np.isfinite(o2_pose[parent]))):
+                continue
+            vec = o2_pose[jid] - o2_pose[parent]
             if float(np.linalg.norm(vec)) <= 1e-9:
                 continue
             yaw, pitch = _direction_to_yaw_pitch(vec)
             filt = self._joint_filter(jid)
-            yaw_hat = filt["yaw_k"].update(yaw)
-            pitch_hat = filt["pitch_k"].update(pitch)
-            filt["yaw_e"].filter(yaw_hat)
-            filt["pitch_e"].filter(pitch_hat)
+            filt["yaw_e"].filter(yaw)
+            filt["pitch_e"].filter(pitch)
+            filt["initialized"] = True
+
+    def predict(self, o2_pose: np.ndarray, o2_mask: np.ndarray) -> np.ndarray:
+        """Reconstruye una pose FK anclada en O2 actuales y raices suavizadas."""
+        o2_pose = np.asarray(o2_pose, dtype=float)
+        o2_mask = np.asarray(o2_mask, dtype=bool)
+        out = np.full((NUM_JOINTS, 3), np.nan)
+        torso = (
+            self.last_virtual_torso.copy()
+            if np.all(np.isfinite(self.last_virtual_torso))
+            else None
+        )
+        if o2_pose.shape == (NUM_JOINTS, 3) and o2_mask.shape[0] >= NUM_JOINTS:
+            for jid in ACTIVE_JOINTS_SORTED:
+                if o2_mask[jid] and np.all(np.isfinite(o2_pose[jid])):
+                    out[jid] = o2_pose[jid]
+                    continue
+                parent = self.parents.get(jid)
+                if parent is None:
+                    if torso is not None and jid in self.root_offset_filters:
+                        offset_filters = self.root_offset_filters[jid]
+                        if all(offset_filters[axis].x_prev is not None for axis in range(3)):
+                            offset = np.array(
+                                [float(offset_filters[axis].x_prev) for axis in range(3)],
+                                dtype=float,
+                            )
+                            out[jid] = torso + offset
+                            continue
+                    if jid in self.root_filters:
+                        root_filters = self.root_filters[jid]
+                        if all(root_filters[axis].x_prev is not None for axis in range(3)):
+                            out[jid] = np.array(
+                                [float(root_filters[axis].x_prev) for axis in range(3)],
+                                dtype=float,
+                            )
+
+        for jid in ACTIVE_JOINTS_SORTED:
+            parent = self.parents.get(jid)
+            L = self.bone_lengths.get(jid)
+            if parent is None or parent not in range(NUM_JOINTS) or L is None or L <= 0.0:
+                continue
+            if np.all(np.isfinite(out[jid])):
+                continue
+            if not np.all(np.isfinite(out[parent])):
+                continue
+            filt = self.filters.get(jid)
+            if filt is None or not bool(filt.get("initialized", False)):
+                continue
+            yaw = float(filt["yaw_e"].x_prev)
+            pitch = float(filt["pitch_e"].x_prev)
+            out[jid] = out[parent] + float(L) * _yaw_pitch_to_direction(yaw, pitch)
+
+        self.last_prediction = out.copy()
+        return out
 
 
 # =============================================================================
@@ -3712,7 +3873,7 @@ class BodyTracker:
             else O1A1_CONE_RMS_PX
         )
         self.last_pose_ik_report: dict = {}
-        self.angle_fk_predictor = AngleFKPredictor(
+        self.angle_fk_predictor = OneEuroFKPredictor(
             parents=getattr(kalman, "parents", {}),
             bone_lengths=getattr(kalman, "bone_lengths", {}),
             fps=getattr(kalman, "fps", 30.0),
@@ -3764,8 +3925,7 @@ class BodyTracker:
             s.reset_frame()
 
         # Paso 2: Kalman predict (avanza todos los filtros)
-        kalman_predicted_pose = self.kalman.predict_all()
-        self.angle_fk_prediction = self.angle_fk_predictor.predict(kalman_predicted_pose)
+        self.kalman.predict_all()
 
         # Paso 3: Clasificar nivel de observacion (O)
         # Tambien calcula los rayos para los joints O1.
@@ -3853,6 +4013,15 @@ class BodyTracker:
             s.best_anchor       = best_anc
             s.anchor_candidates = candidates
             s.best_anchor_pair  = best_pair
+
+        o2_pose_for_fk = np.full((NUM_JOINTS, 3), np.nan)
+        o2_mask_for_fk = np.zeros(NUM_JOINTS, dtype=bool)
+        for jid, s in self.states.items():
+            if s.obs_level == ObsLevel.O2 and np.all(np.isfinite(s.obs_3d)):
+                o2_pose_for_fk[jid] = s.obs_3d
+                o2_mask_for_fk[jid] = True
+        self.angle_fk_predictor.update_from_o2(o2_pose_for_fk, o2_mask_for_fk)
+        self.angle_fk_prediction = self.angle_fk_predictor.predict(o2_pose_for_fk, o2_mask_for_fk)
 
         # Paso 5: Inferencia por joint
         # Orden: O2 primero, luego O1, luego O0.
@@ -4035,7 +4204,6 @@ class BodyTracker:
             if np.all(np.isfinite(s.position)):
                 pose[jid] = s.position
 
-        self.angle_fk_predictor.update(pose)
         self.frame_idx += 1
         return pose
 
@@ -4251,6 +4419,8 @@ if __name__ == "__main__":
     parser.add_argument("--cam-frame-offsets", type=int, nargs="+", default=None,
                         help="Offset por video, en frames: lee cam_i en frame_idx + offset_i")
     parser.add_argument("--openpose",   type=Path, default=Path(r"C:\openpose\models"))
+    parser.add_argument("--undistort-images-alpha", type=float, default=None,
+                        help="Trabaja todo el pipeline 2D en frames undistorsionados con este alpha; 1 conserva FOV")
     parser.add_argument("--openpose-undistort-alpha", type=float, default=None,
                         help="Si se define, OpenPose corre en frames undistorsionados con este alpha; 1 conserva FOV")
     parser.add_argument("--fps",        type=float, default=30.0)
@@ -4349,6 +4519,8 @@ if __name__ == "__main__":
     args.yolo_seg_every = max(1, int(args.yolo_seg_every))
     args.yolo_seg_alpha = float(np.clip(args.yolo_seg_alpha, 0.0, 1.0))
     args.yolo_seg_workers = max(0, int(args.yolo_seg_workers))
+    if args.undistort_images_alpha is not None:
+        args.undistort_images_alpha = float(np.clip(args.undistort_images_alpha, 0.0, 1.0))
     if args.openpose_undistort_alpha is not None:
         args.openpose_undistort_alpha = float(np.clip(args.openpose_undistort_alpha, 0.0, 1.0))
     args.display_every = max(1, int(args.display_every))
@@ -4398,8 +4570,44 @@ if __name__ == "__main__":
         n_frames_by_cam.append(n_frames)
         frame_sizes_by_cam.append((frame_w, frame_h))
 
+    image_undistort_maps = None
+    if args.undistort_images_alpha is not None:
+        image_undistort_maps = []
+        cam_objects_undistorted = []
+        Ps_undistorted = []
+        print(
+            "\n[2.5] Todo el pipeline 2D usara frames undistorsionados "
+            f"(alpha={args.undistort_images_alpha:g})."
+        )
+        for cam, (frame_w, frame_h) in zip(cam_objects_all, frame_sizes_by_cam):
+            new_K, _ = cv2.getOptimalNewCameraMatrix(
+                cam.K,
+                as_opencv_distortion(cam.dist),
+                (frame_w, frame_h),
+                args.undistort_images_alpha,
+                (frame_w, frame_h),
+            )
+            map_x, map_y = cv2.initUndistortRectifyMap(
+                cam.K,
+                as_opencv_distortion(cam.dist),
+                None,
+                new_K,
+                (frame_w, frame_h),
+                cv2.CV_32FC1,
+            )
+            undist_cam = UndistortedCameraView(cam, new_K)
+            image_undistort_maps.append((map_x, map_y))
+            cam_objects_undistorted.append(undist_cam)
+            Ps_undistorted.append(np.asarray(undist_cam.P, dtype=np.float64))
+            print(
+                f"    Cam {cam.camera_id}: newK fx={new_K[0,0]:.1f} "
+                f"fy={new_K[1,1]:.1f} | dist=0"
+            )
+        cam_objects_all = cam_objects_undistorted
+        Ps_all = Ps_undistorted
+
     openpose_undistort_maps = None
-    if args.openpose_undistort_alpha is not None:
+    if args.openpose_undistort_alpha is not None and image_undistort_maps is None:
         openpose_undistort_maps = []
         print(
             "\n[2.5] OpenPose usara frames undistorsionados "
@@ -5281,12 +5489,25 @@ if __name__ == "__main__":
             print("[FIN] No se pudieron leer mas frames.")
             break
 
+        frames_for_processing = frames
+        if image_undistort_maps is not None:
+            frames_for_processing = [
+                cv2.remap(
+                    frame,
+                    map_x,
+                    map_y,
+                    interpolation=cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_CONSTANT,
+                )
+                for frame, (map_x, map_y) in zip(frames, image_undistort_maps)
+            ]
+
         keypoints_all = []
-        for cam_idx, (frame, cam_id) in enumerate(zip(frames, args.cam_ids)):
+        for cam_idx, (frame, cam_id) in enumerate(zip(frames_for_processing, args.cam_ids)):
             if openpose_undistort_maps is not None:
                 map_x, map_y = openpose_undistort_maps[cam_idx]
                 frame_for_openpose = cv2.remap(
-                    frame,
+                    frames[cam_idx],
                     map_x,
                     map_y,
                     interpolation=cv2.INTER_LINEAR,
@@ -5304,7 +5525,7 @@ if __name__ == "__main__":
 
         if args.show_yolo_seg:
             if (frame_idx - args.start_frame) % args.yolo_seg_every == 0:
-                yolo_seg_masks = run_yolo_segmentation(frames, keypoints_all)
+                yolo_seg_masks = run_yolo_segmentation(frames_for_processing, keypoints_all)
             n_masks = sum(1 for mask in yolo_seg_masks if mask is not None)
         else:
             n_masks = 0
@@ -5384,7 +5605,7 @@ if __name__ == "__main__":
         # Dibujar videos 2D
         for ax in video_axes:
             ax.clear(); ax.axis("off")
-        for i, (ax, frame, kp) in enumerate(zip(video_axes, frames, keypoints_all)):
+        for i, (ax, frame, kp) in enumerate(zip(video_axes, frames_for_processing, keypoints_all)):
             img = frame.copy()
             if args.show_yolo_seg:
                 img = draw_yolo_mask_overlay(img, yolo_seg_masks[i])
