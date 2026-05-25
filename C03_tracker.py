@@ -139,9 +139,13 @@ SIGMA_COV_ELBOW_WRIST: float = 0.15
 SIGMA_CONE_MIN_RAD: float = np.deg2rad(0.35)
 SIGMA_BONE_M: float = 0.05
 SIGMA_DIR: float = 0.02
-SIGMA_TEMP_M: float = 0.02
+SIGMA_TEMP_M: float = 0.05
 SIGMA_REPROJ_PX: float = 8.0
 SIGMA_LAST_EP: float = 5.0
+ANGLE_FK_KALMAN_Q: float = 0.08
+ANGLE_FK_KALMAN_R: float = 0.10
+ANGLE_FK_ONE_EURO_MIN_CUTOFF: float = 1.6
+ANGLE_FK_ONE_EURO_BETA: float = 0.12
 O1A1_MAX_ACCEPTED_EP: float = 5.0
 O1A1_MASK_SEGMENT_SAMPLES: int = 3
 O1A1_MASK_SPHERE_SAMPLES: int = 100
@@ -1111,9 +1115,10 @@ def estimate_o1a1_position_mask_energy(
     previous_position: Optional[np.ndarray] = None,
     previous_anchor_position: Optional[np.ndarray] = None,
     kalman_position: Optional[np.ndarray] = None,
+    fk_prediction_position: Optional[np.ndarray] = None,
     cone_half_angle_rad: Optional[float] = None,
 ) -> tuple[np.ndarray, dict]:
-    """O1.A1 con energia E_cov + E_reproj + E_bone + E_dir + E_temp."""
+    """O1.A1 con energia E_cov + E_reproj + E_bone + E_pred."""
     anchor = np.asarray(anchor_3d, dtype=float).reshape(3)
     ro, rd, ray_ok = _normalize_ray(ray_origin, ray_dir)
     L = float(max(bone_length, 1e-9))
@@ -1144,9 +1149,17 @@ def estimate_o1a1_position_mask_energy(
         if kalman_position is not None and np.all(np.isfinite(kalman_position))
         else None
     )
+    fk_ref = (
+        np.asarray(fk_prediction_position, dtype=float).reshape(3)
+        if fk_prediction_position is not None and np.all(np.isfinite(fk_prediction_position))
+        else None
+    )
 
-    seed_ref = prev if prev is not None else kalman_ref
-    seed_source = "temporal" if prev is not None else ("kalman" if kalman_ref is not None else "energy")
+    seed_ref = fk_ref if fk_ref is not None else (prev if prev is not None else kalman_ref)
+    seed_source = (
+        "angle_fk"
+        if fk_ref is not None else ("temporal" if prev is not None else ("kalman" if kalman_ref is not None else "energy"))
+    )
 
     candidates, candidate_source = cone_sphere_shell_candidates(
         anchor=anchor,
@@ -1181,15 +1194,6 @@ def estimate_o1a1_position_mask_energy(
     sigma_cov = sigma_cov_for_joint(state.joint_id)
     last_ep = float(state.o1a1_last_ep) if np.isfinite(state.o1a1_last_ep) else 0.0
     temporal_gate = max(0.0, 1.0 - (last_ep / SIGMA_LAST_EP) ** 2)
-
-    prev_dir = None
-    if prev is not None and prev_anchor is not None:
-        prev_dir = prev - prev_anchor
-        prev_norm = np.linalg.norm(prev_dir)
-        if prev_norm > 1e-9:
-            prev_dir = prev_dir / prev_norm
-        else:
-            prev_dir = None
 
     def energy_for_points(points: np.ndarray) -> tuple[np.ndarray, dict[str, np.ndarray], np.ndarray]:
         points = np.asarray(points, dtype=float).reshape(-1, 3)
@@ -1228,20 +1232,9 @@ def estimate_o1a1_position_mask_energy(
         bone_dists = np.linalg.norm(points - anchor, axis=1)
         terms["bone"] = anchor_conf * ((bone_dists - L) / SIGMA_BONE_M) ** 2
 
-        if temporal_gate > 0.0 and prev_dir is not None:
-            cur_dir = points - anchor
-            cur_norm = np.linalg.norm(cur_dir, axis=1)
-            ok = cur_norm > 1e-9
-            cur_unit = np.zeros_like(cur_dir)
-            cur_unit[ok] = cur_dir[ok] / cur_norm[ok, None]
-            terms["dir"] = temporal_gate * np.sum(
-                ((cur_unit - prev_dir) / SIGMA_DIR) ** 2,
-                axis=1,
-            )
-
-        if temporal_gate > 0.0 and prev is not None:
+        if temporal_gate > 0.0 and fk_ref is not None:
             terms["temp"] = temporal_gate * np.sum(
-                ((points - prev) / SIGMA_TEMP_M) ** 2,
+                ((points - fk_ref) / SIGMA_TEMP_M) ** 2,
                 axis=1,
             )
 
@@ -1279,17 +1272,9 @@ def estimate_o1a1_position_mask_energy(
             np.sqrt(anchor_conf) * (np.linalg.norm(p - anchor) - L) / SIGMA_BONE_M
         )
 
-        if temporal_gate > 0.0 and prev_dir is not None:
-            cur_vec = p - anchor
-            cur_norm = float(np.linalg.norm(cur_vec))
-            if cur_norm > 1e-9:
-                residuals.extend(
-                    (np.sqrt(temporal_gate) * (cur_vec / cur_norm - prev_dir) / SIGMA_DIR).tolist()
-                )
-
-        if temporal_gate > 0.0 and prev is not None:
+        if temporal_gate > 0.0 and fk_ref is not None:
             residuals.extend(
-                (np.sqrt(temporal_gate) * (p - prev) / SIGMA_TEMP_M).tolist()
+                (np.sqrt(temporal_gate) * (p - fk_ref) / SIGMA_TEMP_M).tolist()
             )
 
         return np.asarray(residuals, dtype=float)
@@ -1418,6 +1403,11 @@ def estimate_o1a1_position_mask_energy(
             float(np.linalg.norm(estimated - kalman_ref))
             if kalman_ref is not None else np.nan
         ),
+        "fk_prediction_residual": (
+            float(np.linalg.norm(estimated - fk_ref))
+            if fk_ref is not None else np.nan
+        ),
+        "fk_prediction_used": bool(fk_ref is not None),
         "coverage_available": best_valid_cov,
         "reproj_error_px": (
             float(np.sqrt(best_terms["reproj"] * (SIGMA_REPROJ_PX**2) / max(joint_conf, 1e-9)))
@@ -1442,6 +1432,7 @@ def estimate_o1a2_position_mask_energy(
     mask_infos: Optional[list[Optional[dict]]] = None,
     previous_position: Optional[np.ndarray] = None,
     kalman_position: Optional[np.ndarray] = None,
+    fk_prediction_position: Optional[np.ndarray] = None,
 ) -> tuple[np.ndarray, dict]:
     """O1.A2 con energia tipo O1.A1, pero con doble restriccion de hueso."""
     ca = np.asarray(anchor_a_3d, dtype=float).reshape(3)
@@ -1462,6 +1453,11 @@ def estimate_o1a2_position_mask_energy(
         if kalman_position is not None and np.all(np.isfinite(kalman_position))
         else None
     )
+    fk_ref = (
+        np.asarray(fk_prediction_position, dtype=float).reshape(3)
+        if fk_prediction_position is not None and np.all(np.isfinite(fk_prediction_position))
+        else None
+    )
 
     anchor_vec = cb - ca
     anchor_dist = float(np.linalg.norm(anchor_vec))
@@ -1474,11 +1470,10 @@ def estimate_o1a2_position_mask_energy(
         extension_alpha = 0.5
         extended_seed = 0.5 * (ca + cb)
 
-    # O1.A2 tiene dos anclas: arrancar desde la hipotesis extendida entre ellas.
-    # Temporal/Kalman se conservan como contexto energetico, pero la primera nube
-    # de LM nace alrededor de esta proporcion anatomica.
-    seed_ref = extended_seed
-    seed_source = "extended_ratio"
+    # O1.A2 tiene dos anclas: la geometria extendida ordena la nube inicial,
+    # pero si ya existe prediccion FK angular se usa como guia temporal.
+    seed_ref = fk_ref if fk_ref is not None else extended_seed
+    seed_source = "angle_fk" if fk_ref is not None else "extended_ratio"
 
     circle_center, circle_radius, circle_normal, circle_valid = anatomical_circle_geometry(ca, ra, cb, rb)
     rng = np.random.default_rng()
@@ -1515,6 +1510,8 @@ def estimate_o1a2_position_mask_energy(
         extended_seed_points.append(prev)
     if kalman_ref is not None:
         extended_seed_points.append(kalman_ref)
+    if fk_ref is not None:
+        extended_seed_points.append(fk_ref)
     extended_seed_points = np.asarray(extended_seed_points, dtype=float).reshape(-1, 3)
 
     depths = (circle_points - ro) @ rd
@@ -1631,20 +1628,8 @@ def estimate_o1a2_position_mask_energy(
             + ((db - rb) / SIGMA_BONE_M) ** 2
         )
 
-        if temporal_gate > 0.0 and prev is not None:
-            terms["temp"] = temporal_gate * np.sum(((points - prev) / SIGMA_TEMP_M) ** 2, axis=1)
-            prev_mid = 0.5 * (ca + cb)
-            prev_vec = prev - prev_mid
-            prev_norm = float(np.linalg.norm(prev_vec))
-            if prev_norm > 1e-9:
-                prev_dir = prev_vec / prev_norm
-                cur_mid = prev_mid
-                cur_vec = points - cur_mid
-                cur_norm = np.linalg.norm(cur_vec, axis=1)
-                ok = cur_norm > 1e-9
-                cur_unit = np.zeros_like(cur_vec)
-                cur_unit[ok] = cur_vec[ok] / cur_norm[ok, None]
-                terms["dir"] = temporal_gate * np.sum(((cur_unit - prev_dir) / SIGMA_DIR) ** 2, axis=1)
+        if temporal_gate > 0.0 and fk_ref is not None:
+            terms["temp"] = temporal_gate * np.sum(((points - fk_ref) / SIGMA_TEMP_M) ** 2, axis=1)
 
         total = np.zeros(n, dtype=float)
         for values in terms.values():
@@ -1672,8 +1657,8 @@ def estimate_o1a2_position_mask_energy(
         residuals.append(np.sqrt(anchor_conf) * (np.linalg.norm(p - ca) - ra) / SIGMA_BONE_M)
         residuals.append(np.sqrt(anchor_conf) * (np.linalg.norm(p - cb) - rb) / SIGMA_BONE_M)
 
-        if temporal_gate > 0.0 and prev is not None:
-            residuals.extend((np.sqrt(temporal_gate) * (p - prev) / SIGMA_TEMP_M).tolist())
+        if temporal_gate > 0.0 and fk_ref is not None:
+            residuals.extend((np.sqrt(temporal_gate) * (p - fk_ref) / SIGMA_TEMP_M).tolist())
 
         return np.asarray(residuals, dtype=float)
 
@@ -1762,6 +1747,11 @@ def estimate_o1a2_position_mask_energy(
         "sigma_cov": float(sigma_cov),
         "last_ep": float(last_ep),
         "temporal_gate": float(temporal_gate),
+        "fk_prediction_residual": (
+            float(np.linalg.norm(estimated - fk_ref))
+            if fk_ref is not None else np.nan
+        ),
+        "fk_prediction_used": bool(fk_ref is not None),
         "bone_residual_a": float(np.linalg.norm(estimated - ca) - ra),
         "bone_residual_b": float(np.linalg.norm(estimated - cb) - rb),
         "coverage_available": bool(valid_cov[best_idx]),
@@ -2651,6 +2641,7 @@ def infer_O1_A2(
     kalman: KalmanRig,
     cam_objects: Optional[list] = None,
     mask_infos: Optional[list[Optional[dict]]] = None,
+    fk_prediction: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """
     O1·A2 -- Observacion O1 + circulo anatomico (si hay par strong disponible),
@@ -2696,6 +2687,7 @@ def infer_O1_A2(
                 mask_infos=mask_infos,
                 previous_position=previous_joint_position(state),
                 kalman_position=temporal_prediction,
+                fk_prediction_position=fk_prediction,
             )
             state.o1a1_metrics = metrics
             state.o1a1_last_ep = (
@@ -2782,6 +2774,7 @@ def infer_O1_A1(
     kalman: KalmanRig,
     cam_objects: Optional[list] = None,
     mask_infos: Optional[list[Optional[dict]]] = None,
+    fk_prediction: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """
     O1·A1 -- Optimizacion cono + esfera anatomica + continuidad temporal.
@@ -2827,6 +2820,7 @@ def infer_O1_A1(
             previous_position=previous_position,
             previous_anchor_position=state.o1a1_previous_anchor_position,
             kalman_position=kalman_ref,
+            fk_prediction_position=fk_prediction,
             cone_half_angle_rad=state.ray_cone_half_angle_rad,
         )
     else:
@@ -2871,6 +2865,7 @@ def infer_O1_A1_wrist_from_elbow_nearest_camera(
     kalman: KalmanRig,
     cam_objects: Optional[list] = None,
     mask_infos: Optional[list[Optional[dict]]] = None,
+    fk_prediction: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """
     O1.A1 especial para munecas: optimizacion con esfera centrada en el codo actual.
@@ -2915,6 +2910,7 @@ def infer_O1_A1_wrist_from_elbow_nearest_camera(
             previous_position=previous_position,
             previous_anchor_position=state.o1a1_previous_anchor_position,
             kalman_position=kalman_ref,
+            fk_prediction_position=fk_prediction,
             cone_half_angle_rad=state.ray_cone_half_angle_rad,
         )
     else:
@@ -3478,6 +3474,188 @@ def optimize_body_pose_ik(
 
 
 # =============================================================================
+# Predictor angular Kalman -> One Euro -> FK
+# =============================================================================
+
+def _wrap_angle(angle: float) -> float:
+    """Normaliza un angulo a [-pi, pi]."""
+    return float((angle + np.pi) % (2.0 * np.pi) - np.pi)
+
+
+def _unwrap_near(angle: float, reference: float) -> float:
+    """Mueve angle al equivalente mas cercano a reference."""
+    return float(reference + _wrap_angle(angle - reference))
+
+
+def _direction_to_yaw_pitch(direction: np.ndarray) -> tuple[float, float]:
+    d = np.asarray(direction, dtype=float).reshape(3)
+    n = float(np.linalg.norm(d))
+    if n <= 1e-9:
+        return 0.0, 0.0
+    d = d / n
+    yaw = float(np.arctan2(d[1], d[0]))
+    pitch = float(np.arctan2(d[2], max(np.linalg.norm(d[:2]), 1e-9)))
+    return yaw, pitch
+
+
+def _yaw_pitch_to_direction(yaw: float, pitch: float) -> np.ndarray:
+    cp = float(np.cos(pitch))
+    return np.array([
+        cp * np.cos(yaw),
+        cp * np.sin(yaw),
+        np.sin(pitch),
+    ], dtype=float)
+
+
+class AngleKalman1D:
+    """Kalman 1D de angulo con velocidad angular constante."""
+
+    def __init__(self, dt: float, q: float = ANGLE_FK_KALMAN_Q, r: float = ANGLE_FK_KALMAN_R):
+        self.dt = float(max(dt, 1e-6))
+        self.q = float(max(q, 1e-9))
+        self.r = float(max(r, 1e-9))
+        self.x = np.zeros(2, dtype=float)  # theta, theta_dot
+        self.P = np.eye(2, dtype=float)
+        self.initialized = False
+
+    def predict(self) -> float:
+        if not self.initialized:
+            return float(self.x[0])
+        F = np.array([[1.0, self.dt], [0.0, 1.0]], dtype=float)
+        q = self.q
+        dt = self.dt
+        Q = q * np.array([[0.25 * dt**4, 0.5 * dt**3], [0.5 * dt**3, dt**2]], dtype=float)
+        self.x = F @ self.x
+        self.P = F @ self.P @ F.T + Q
+        return float(self.x[0])
+
+    def update(self, measurement: float) -> float:
+        z = float(measurement)
+        if not self.initialized:
+            self.x[:] = [z, 0.0]
+            self.P = np.eye(2, dtype=float) * 0.1
+            self.initialized = True
+            return z
+        z = _unwrap_near(z, float(self.x[0]))
+        H = np.array([[1.0, 0.0]], dtype=float)
+        y = np.array([z - float(H @ self.x)], dtype=float)
+        S = H @ self.P @ H.T + self.r
+        K = self.P @ H.T / float(S[0, 0])
+        self.x = self.x + (K[:, 0] * y[0])
+        self.P = (np.eye(2) - K @ H) @ self.P
+        return float(self.x[0])
+
+
+class OneEuroFilter1D:
+    """Suavizador One Euro para limpiar jitter con poca latencia."""
+
+    def __init__(self, dt: float, min_cutoff: float, beta: float, d_cutoff: float = 1.0):
+        self.dt = float(max(dt, 1e-6))
+        self.min_cutoff = float(max(min_cutoff, 1e-6))
+        self.beta = float(max(beta, 0.0))
+        self.d_cutoff = float(max(d_cutoff, 1e-6))
+        self.x_prev: Optional[float] = None
+        self.dx_prev: float = 0.0
+
+    def _alpha(self, cutoff: float) -> float:
+        tau = 1.0 / (2.0 * np.pi * max(cutoff, 1e-6))
+        return float(1.0 / (1.0 + tau / self.dt))
+
+    def filter(self, value: float) -> float:
+        x = float(value)
+        if self.x_prev is None:
+            self.x_prev = x
+            self.dx_prev = 0.0
+            return x
+        x = _unwrap_near(x, self.x_prev)
+        dx = (x - self.x_prev) / self.dt
+        a_d = self._alpha(self.d_cutoff)
+        dx_hat = a_d * dx + (1.0 - a_d) * self.dx_prev
+        cutoff = self.min_cutoff + self.beta * abs(dx_hat)
+        a = self._alpha(cutoff)
+        x_hat = a * x + (1.0 - a) * self.x_prev
+        self.x_prev = float(x_hat)
+        self.dx_prev = float(dx_hat)
+        return float(x_hat)
+
+
+class AngleFKPredictor:
+    """
+    Predice posiciones desde angulos de huesos:
+    angulos crudos -> Kalman angular -> One Euro -> FK.
+    """
+
+    def __init__(self, parents: dict, bone_lengths: dict, fps: float):
+        self.parents = dict(parents or {})
+        self.bone_lengths = dict(bone_lengths or {})
+        self.dt = 1.0 / max(float(fps), 1e-6)
+        self.filters: dict[int, dict[str, object]] = {}
+
+    def _joint_filter(self, jid: int) -> dict[str, object]:
+        if jid not in self.filters:
+            self.filters[jid] = {
+                "yaw_k": AngleKalman1D(self.dt),
+                "pitch_k": AngleKalman1D(self.dt),
+                "yaw_e": OneEuroFilter1D(
+                    self.dt,
+                    ANGLE_FK_ONE_EURO_MIN_CUTOFF,
+                    ANGLE_FK_ONE_EURO_BETA,
+                ),
+                "pitch_e": OneEuroFilter1D(
+                    self.dt,
+                    ANGLE_FK_ONE_EURO_MIN_CUTOFF,
+                    ANGLE_FK_ONE_EURO_BETA,
+                ),
+            }
+        return self.filters[jid]
+
+    def predict(self, kalman_pose: np.ndarray) -> np.ndarray:
+        out = np.asarray(kalman_pose, dtype=float).copy()
+        if out.shape != (NUM_JOINTS, 3):
+            out = np.full((NUM_JOINTS, 3), np.nan)
+
+        for jid in ACTIVE_JOINTS_SORTED:
+            parent = self.parents.get(jid)
+            L = self.bone_lengths.get(jid)
+            if parent is None or parent not in range(NUM_JOINTS) or L is None or L <= 0.0:
+                continue
+            if not np.all(np.isfinite(out[parent])):
+                continue
+            filt = self.filters.get(jid)
+            if filt is None:
+                continue
+            yaw_k = filt["yaw_k"]
+            pitch_k = filt["pitch_k"]
+            if not (yaw_k.initialized and pitch_k.initialized):
+                continue
+            yaw = filt["yaw_e"].filter(yaw_k.predict())
+            pitch = filt["pitch_e"].filter(pitch_k.predict())
+            out[jid] = out[parent] + float(L) * _yaw_pitch_to_direction(yaw, pitch)
+        return out
+
+    def update(self, pose: np.ndarray) -> None:
+        pose = np.asarray(pose, dtype=float)
+        if pose.shape != (NUM_JOINTS, 3):
+            return
+        for jid in ACTIVE_JOINTS_SORTED:
+            parent = self.parents.get(jid)
+            L = self.bone_lengths.get(jid)
+            if parent is None or parent not in range(NUM_JOINTS) or L is None or L <= 0.0:
+                continue
+            if not (np.all(np.isfinite(pose[jid])) and np.all(np.isfinite(pose[parent]))):
+                continue
+            vec = pose[jid] - pose[parent]
+            if float(np.linalg.norm(vec)) <= 1e-9:
+                continue
+            yaw, pitch = _direction_to_yaw_pitch(vec)
+            filt = self._joint_filter(jid)
+            yaw_hat = filt["yaw_k"].update(yaw)
+            pitch_hat = filt["pitch_k"].update(pitch)
+            filt["yaw_e"].filter(yaw_hat)
+            filt["pitch_e"].filter(pitch_hat)
+
+
+# =============================================================================
 # BodyTracker -- motor principal
 # =============================================================================
 
@@ -3534,6 +3712,12 @@ class BodyTracker:
             else O1A1_CONE_RMS_PX
         )
         self.last_pose_ik_report: dict = {}
+        self.angle_fk_predictor = AngleFKPredictor(
+            parents=getattr(kalman, "parents", {}),
+            bone_lengths=getattr(kalman, "bone_lengths", {}),
+            fps=getattr(kalman, "fps", 30.0),
+        )
+        self.angle_fk_prediction = np.full((NUM_JOINTS, 3), np.nan)
 
         self.states: dict[int, JointState] = {
             jid: JointState(joint_id=jid)
@@ -3580,7 +3764,8 @@ class BodyTracker:
             s.reset_frame()
 
         # Paso 2: Kalman predict (avanza todos los filtros)
-        self.kalman.predict_all()
+        kalman_predicted_pose = self.kalman.predict_all()
+        self.angle_fk_prediction = self.angle_fk_predictor.predict(kalman_predicted_pose)
 
         # Paso 3: Clasificar nivel de observacion (O)
         # Tambien calcula los rayos para los joints O1.
@@ -3696,6 +3881,7 @@ class BodyTracker:
                         self.kalman,
                         cam_objects=cam_objects,
                         mask_infos=mask_infos,
+                        fk_prediction=self.angle_fk_prediction[jid],
                     )
                     s.provenance = s.best_anchor_pair if s.best_anchor_pair else anc_id
                     s.strategy_key = "O1.A2"
@@ -3710,6 +3896,7 @@ class BodyTracker:
                             s, elbow_s, self.bone_lengths, self.kalman,
                             cam_objects=cam_objects,
                             mask_infos=mask_infos,
+                            fk_prediction=self.angle_fk_prediction[jid],
                         )
                         s.anchor_level = AnchorLevel.A1
                         s.best_anchor = elbow_id
@@ -3735,6 +3922,7 @@ class BodyTracker:
                         s, anc_s, self.bone_lengths, self.kalman,
                         cam_objects=cam_objects,
                         mask_infos=mask_infos,
+                        fk_prediction=self.angle_fk_prediction[jid],
                     )
                     s.provenance = anc_id
                     s.strategy_key = "O1.A1"
@@ -3747,6 +3935,7 @@ class BodyTracker:
                             s, seq_anchor, self.bone_lengths, self.kalman,
                             cam_objects=cam_objects,
                             mask_infos=mask_infos,
+                            fk_prediction=self.angle_fk_prediction[jid],
                         )
                         s.anchor_level = AnchorLevel.A1
                         s.best_anchor = seq_anchor_id
@@ -3846,6 +4035,7 @@ class BodyTracker:
             if np.all(np.isfinite(s.position)):
                 pose[jid] = s.position
 
+        self.angle_fk_predictor.update(pose)
         self.frame_idx += 1
         return pose
 
@@ -5406,8 +5596,8 @@ if __name__ == "__main__":
                 f"    cov={float(residuals.get('cov', np.nan)):4.2f} "
                 f"rpr={float(residuals.get('reproj', np.nan)):4.2f} "
                 f"bone={float(residuals.get('bone', np.nan)):4.2f} "
-                f"dir={float(residuals.get('dir', np.nan)):4.2f} "
-                f"tmp={float(residuals.get('temp', np.nan)):4.2f}"
+                f"fk={float(residuals.get('temp', np.nan)):4.2f} "
+                f"fk_d={float(m.get('fk_prediction_residual', np.nan)):4.2f}m"
             )
             if len(o1_energy_error_lines) >= 10:
                 break
