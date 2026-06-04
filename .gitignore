@@ -1,3 +1,4 @@
 videos/
 intrinsics/
 extrinsics/
+__pycache__/

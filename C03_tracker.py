@@ -5674,6 +5674,7 @@ if __name__ == "__main__":
             key  = tracker._strategy_label(s)
             col  = STRATEGY_COLOR.get(base_strategy_key(key), "#888888")
             ax3d.scatter(*pose_disp[jid], color=col, s=25, zorder=5)
+            
             if selected_joint[0] == jid:
                 ax3d.scatter(
                     *pose_disp[jid],
@@ -5707,17 +5708,17 @@ if __name__ == "__main__":
                     [pose_disp[ja,2], pose_disp[jb,2]],
                     color=col, linewidth=1.5, alpha=0.9
                 )
-
-        shoulder_sphere_points = draw_right_shoulder_elbow_sphere(ax3d)
-        o1a1_cylinder_points = draw_o1a1_search_cylinders(ax3d)
+        
+        #shoulder_sphere_points = draw_right_shoulder_elbow_sphere(ax3d)
+        #o1a1_cylinder_points = draw_o1a1_search_cylinders(ax3d)
         #left_bigtoe_sphere_points = draw_left_ankle_bigtoe_sphere(ax3d)
         #left_bigtoe_cone_points = draw_left_bigtoe_observation_cone(ax3d)
 
         pts = pose[valid]
         axis_pts = [pts] if len(pts) else []
-        if args.viz_include_debug_limits:
-            axis_pts.extend(p for p in shoulder_sphere_points if len(p))
-            axis_pts.extend(p for p in o1a1_cylinder_points if len(p))
+        #if args.viz_include_debug_limits:
+        #    axis_pts.extend(p for p in shoulder_sphere_points if len(p))
+        #    axis_pts.extend(p for p in o1a1_cylinder_points if len(p))
             #axis_pts.extend(p for p in left_bigtoe_sphere_points if len(p))
             #axis_pts.extend(p for p in left_bigtoe_cone_points if len(p))
         if axis_pts:
@@ -5739,8 +5740,6 @@ if __name__ == "__main__":
             Patch(color="#e67e22", label="O0.A2 -- Kalman + ancla A2"),
             Patch(color="#f0b27a", label="O0.A1 -- Kalman + 1 esfera"),
             Patch(color="#e74c3c", label="O0.A0 -- Kalman puro"),
-            Line2D([0], [0], color="#9b59b6", linestyle=":", linewidth=2.4,
-                   label="LBigToe -- cono/esfera"),
         ]
         ax_legend.clear()
         ax_legend.axis("off")
